@@ -17,7 +17,6 @@
 import urllib.parse
 import urllib.request
 import ssl
-import time
 from collections import defaultdict
 
 import certifi
@@ -27,42 +26,8 @@ from manage_flows import configure_nifi
 from safe_exceptions import format_safe_exception
 
 
-PARAMETER_CONTEXT_UPDATE_TIMEOUT_SECONDS = 60
-PARAMETER_CONTEXT_UPDATE_POLL_INTERVAL_SECONDS = 1
 ASSET_DOWNLOAD_TIMEOUT_SECONDS = 60
 ASSET_DOWNLOAD_MAX_BYTES = 256 * 1024 * 1024
-_VALUE_UNSET = object()
-
-
-def _select_api_method(api, candidate_names, api_name, operation_name):
-    for candidate_name in candidate_names:
-        method = getattr(api, candidate_name, None)
-        if callable(method):
-            return method
-    names = ", ".join(candidate_names)
-    raise AttributeError(f"{api_name} does not provide a supported {operation_name} method ({names})")
-
-
-def _is_revision_conflict(exc):
-    if getattr(exc, "status", None) != 409:
-        return False
-    reason = str(getattr(exc, "reason", "") or "").lower()
-    body = str(getattr(exc, "body", "") or "").lower()
-    message = str(exc).lower()
-
-    def has_revision_conflict_marker(text):
-        return (
-            ("revision" in text and "conflict" in text)
-            or "current revision" in text
-            or "not the most up-to-date revision" in text
-        )
-
-    return (
-        has_revision_conflict_marker(body)
-        or has_revision_conflict_marker(message)
-        or ("revision" in reason and "conflict" in reason)
-    )
-
 
 def _entity_id(entity):
     component = getattr(entity, "component", None)
@@ -74,42 +39,13 @@ def _component_name(entity):
     return getattr(component, "name", None) or ""
 
 
-def _copy_parameter(param, referenced_assets=None, value_marker=_VALUE_UNSET):
-    kwargs = {
-        "name": param.name,
-        "sensitive": getattr(param, "sensitive", False),
-        "description": getattr(param, "description", None),
-    }
-    if referenced_assets is not None:
-        kwargs["referenced_assets"] = referenced_assets
-    else:
-        kwargs["referenced_assets"] = list(getattr(param, "referenced_assets", None) or [])
-    if value_marker is not _VALUE_UNSET:
-        kwargs["value"] = value_marker
-    elif hasattr(param, "value"):
-        kwargs["value"] = getattr(param, "value", None)
-    return nipyapi.nifi.ParameterDTO(**kwargs)
-
-
-def _build_param_map(pc_id):
-    api = nipyapi.nifi.ParameterContextsApi()
-    result = {}
-    seen = set()
-
-    def walk(cid):
-        if cid in seen:
-            return
-        seen.add(cid)
-        pc = api.get_parameter_context(id=cid)
-        for p in (pc.component.parameters or []):
-            param = p.parameter
-            if param.name not in result:
-                result[param.name] = (cid, param)
-        for inherited in (pc.component.inherited_parameter_contexts or []):
-            walk(inherited.id)
-
-    walk(pc_id)
-    return result
+def _direct_parameter(context_id, param_name):
+    """Return (context, parameter DTO or None) for a parameter defined directly in a context."""
+    pc = nipyapi.parameters.get_parameter_context(context_id, identifier_type="id")
+    for p in (pc.component.parameters or []):
+        if p.parameter.name == param_name:
+            return pc, p.parameter
+    return pc, None
 
 
 def _validate_asset_specs(assets_spec, scope_name):
@@ -126,22 +62,6 @@ def _count_values(values):
     for value in values:
         counts[value] += 1
     return counts
-
-
-def _get_existing_assets(context_id):
-    api = nipyapi.nifi.ParameterContextsApi()
-    get_assets = _select_api_method(
-        api,
-        ["get_assets1", "get_assets"],
-        "ParameterContextsApi",
-        "asset listing",
-    )
-    result = get_assets(context_id=context_id)
-    assets = {}
-    for asset_entity in (result.assets or []):
-        asset = asset_entity.asset
-        assets[asset.name] = asset
-    return assets
 
 
 def _download_file(url):
@@ -174,114 +94,52 @@ def _download_file(url):
 
 
 def _upload_asset(context_id, filename, data):
-    api = nipyapi.nifi.ParameterContextsApi()
-    create_asset = _select_api_method(
-        api,
-        ["create_asset1", "create_asset"],
-        "ParameterContextsApi",
-        "asset creation",
-    )
     try:
-        result = create_asset(body=data, context_id=context_id, filename=filename)
+        asset = nipyapi.parameters.upload_asset(context_id, file_bytes=data, filename=filename)
     except Exception as exc:
         raise RuntimeError(
             f"[assets] Failed to upload asset '{filename}' to context '{context_id}': {format_safe_exception(exc)}"
         ) from None
-    asset_id = result.asset.id
-    print(f"[assets] Uploaded asset '{filename}' -> id={asset_id}")
-    return result.asset
+    print(f"[assets] Uploaded asset '{filename}' -> id={asset['id']}")
+    return asset
 
 
-def _submit_parameter_context_update(context_id, body, action, timeout=PARAMETER_CONTEXT_UPDATE_TIMEOUT_SECONDS, interval=PARAMETER_CONTEXT_UPDATE_POLL_INTERVAL_SECONDS):
-    api = nipyapi.nifi.ParameterContextsApi()
-    request_id = None
+def _bind_asset_to_parameter(context_id, param_name, asset_id, asset_name, description=None):
+    print(f"[assets] Binding parameter '{param_name}' -> asset '{asset_name}' (id={asset_id})")
+    param = nipyapi.parameters.prepare_parameter_with_asset(
+        param_name, asset_id=asset_id, asset_name=asset_name, description=description,
+    )
     try:
-        req = api.submit_parameter_context_update(context_id=context_id, body=body)
-        request_id = req.request.request_id
+        nipyapi.parameters.upsert_parameter_to_context(context_id, param, identifier_type="id")
     except Exception as exc:
         raise RuntimeError(
-            f"[assets] Failed to submit parameter context update for {action}: {format_safe_exception(exc)}"
+            f"[assets] Failed to bind parameter '{param_name}' to asset '{asset_name}': {format_safe_exception(exc)}"
         ) from None
-
-    deadline = time.time() + timeout
-    try:
-        while True:
-            status = api.get_parameter_context_update(context_id=context_id, request_id=request_id)
-            request = status.request
-            if request.complete:
-                if request.failure_reason:
-                    raise RuntimeError(f"[assets] Parameter context update failed for {action}: {request.failure_reason}")
-                return status
-            if time.time() >= deadline:
-                raise RuntimeError(f"[assets] Parameter context update timed out for {action} after {timeout}s")
-            time.sleep(interval)
-    finally:
-        if request_id:
-            try:
-                api.delete_update_request(context_id=context_id, request_id=request_id)
-            except Exception:
-                pass
-
-
-def _update_direct_parameter_context(context_id, mutate_fn, action):
-    api = nipyapi.nifi.ParameterContextsApi()
-    pc = api.get_parameter_context(id=context_id)
-    current = {p.parameter.name: p.parameter for p in (pc.component.parameters or [])}
-    updated = mutate_fn(current)
-    body = nipyapi.nifi.ParameterContextEntity(
-        id=context_id,
-        revision=pc.revision,
-        component=nipyapi.nifi.ParameterContextDTO(
-            id=context_id,
-            name=pc.component.name,
-            parameters=[nipyapi.nifi.ParameterEntity(parameter=param) for param in updated],
-            inherited_parameter_contexts=list(pc.component.inherited_parameter_contexts or []),
-        ),
-    )
-    _submit_parameter_context_update(context_id, body, action)
-    refreshed = api.get_parameter_context(id=context_id)
-    direct = {p.parameter.name: p.parameter for p in (refreshed.component.parameters or [])}
-    return refreshed, direct
-
-
-def _bind_asset_to_parameter(context_id, param_name, asset_id, asset_name):
-    def mutate(current):
-        param = current.get(param_name)
-        if param is None:
-            raise RuntimeError(f"[assets] Parameter '{param_name}' disappeared before asset binding")
-        print(f"[assets] Binding parameter '{param_name}' -> asset '{asset_name}' (id={asset_id})")
-        return [
-            _copy_parameter(
-                param,
-                referenced_assets=[nipyapi.nifi.AssetReferenceDTO(id=asset_id, name=asset_name)],
-                value_marker=None,
-            )
-        ]
-
-    _update_direct_parameter_context(
-        context_id,
-        mutate,
-        f"bind parameter '{param_name}' to asset '{asset_name}'",
-    )
     print(f"[assets] Parameter '{param_name}' bound to asset '{asset_name}'")
 
 
 def _reconcile_asset_reference(context_id, param_name, param_dto, asset_name, asset_url):
-    existing = _get_existing_assets(context_id)
-    existing_asset = existing.get(asset_name)
+    """Upload the asset unless the context already holds it, then bind the parameter to it.
 
-    if existing_asset and not existing_asset.missing_content:
-        print(f"[assets] Asset '{asset_name}' already exists (id={existing_asset.id}) — skipping upload")
+    param_dto is the parameter's current definition in the context, or None when the
+    parameter does not exist yet; binding creates it.
+    """
+    existing = {a["name"]: a for a in nipyapi.parameters.list_assets(context_id)}
+    existing_asset = existing.get(asset_name)
+    description = getattr(param_dto, "description", None)
+
+    if existing_asset and not existing_asset["missing_content"]:
+        print(f"[assets] Asset '{asset_name}' already exists (id={existing_asset['id']}) — skipping upload")
         refs = list(getattr(param_dto, "referenced_assets", None) or [])
-        if refs and refs[0].id == existing_asset.id and refs[0].name == asset_name:
+        if refs and refs[0].id == existing_asset["id"] and refs[0].name == asset_name:
             print(f"[assets] Parameter '{param_name}' already bound to asset '{asset_name}'")
             return
-        _bind_asset_to_parameter(context_id, param_name, existing_asset.id, asset_name)
+        _bind_asset_to_parameter(context_id, param_name, existing_asset["id"], asset_name, description)
         return
 
     data = _download_file(asset_url)
     asset = _upload_asset(context_id, asset_name, data)
-    _bind_asset_to_parameter(context_id, param_name, asset.id, asset_name)
+    _bind_asset_to_parameter(context_id, param_name, asset["id"], asset_name, description)
 
 
 def reconcile_flow_assets(pg_id, assets_spec, pg_name=""):
@@ -290,24 +148,25 @@ def reconcile_flow_assets(pg_id, assets_spec, pg_name=""):
 
     _validate_asset_specs(assets_spec, f"flow '{pg_name or pg_id}'")
 
-    pg = nipyapi.nifi.ProcessGroupsApi().get_process_group(id=pg_id)
+    pg = nipyapi.canvas.get_process_group(pg_id, "id")
     pc_ref = pg.component.parameter_context
     if not pc_ref:
         print(f"[assets] '{pg_name or pg_id}' has no parameter context — skipping")
         return
 
-    param_map = _build_param_map(pc_ref.id)
+    ownership = nipyapi.parameters.get_parameter_ownership_map(pc_ref.id)
 
     for asset_spec in assets_spec:
         asset_name = asset_spec["name"]
         asset_url = asset_spec["url"]
         param_name = asset_spec["parameter"]
 
-        if param_name not in param_map:
+        if param_name not in ownership:
             print(f"[assets] WARNING: parameter '{param_name}' not found in context of '{pg_name}' — skipping asset '{asset_name}'")
             continue
 
-        context_id, param_dto = param_map[param_name]
+        context_id = ownership[param_name]["context_id"]
+        _pc, param_dto = _direct_parameter(context_id, param_name)
         _reconcile_asset_reference(context_id, param_name, param_dto, asset_name, asset_url)
 
 

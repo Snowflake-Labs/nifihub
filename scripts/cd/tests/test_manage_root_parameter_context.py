@@ -2,6 +2,7 @@
 # Copyright 2026 Snowflake Inc.
 # SPDX-License-Identifier: Apache-2.0
 
+import copy
 import types
 from collections import defaultdict
 
@@ -59,10 +60,23 @@ def _process_group(group_id, name="root", context_ref=None, revision_version=0):
     )
 
 
-class _RevisionConflict(Exception):
-    status = 409
-    reason = "Conflict"
-    body = "Revision version conflict"
+_NOT_PROVIDED = object()
+
+
+def _fake_prepare_parameter(name, value=_NOT_PROVIDED, description=None, sensitive=False):
+    """Mirror nipyapi.parameters.prepare_parameter: None clears, omitted leaves the value."""
+    parameter = types.SimpleNamespace(name=name, description=description, sensitive=sensitive)
+    if value is None:
+        parameter.value = None
+        parameter.value_removed = True
+    elif value is not _NOT_PROVIDED:
+        parameter.value = value
+    return _parameter_entity(parameter)
+
+
+def _fake_prepare_parameter_with_asset(name, asset_id=None, asset_name=None, description=None, assets=None):
+    refs = [_asset_ref(asset_id, asset_name)] if asset_id else [_asset_ref(a["id"], a["name"]) for a in (assets or [])]
+    return _parameter_entity(types.SimpleNamespace(name=name, description=description, referenced_assets=refs))
 
 
 class _Harness:
@@ -75,102 +89,130 @@ class _Harness:
         self.update_process_group_calls = []
         self.create_asset_calls = []
         self.submit_bodies = []
-        self.deleted_update_requests = []
-        self.update_sequences = []
-        self.get_update_calls = []
-        self.attach_conflicts_remaining = 0
         self.next_asset_id = 1
         self.events = []
 
     def install(self, fake_nipyapi):
-        fake_nipyapi.api_methods["FlowApi"]["get_parameter_contexts"] = self.get_parameter_contexts
-        fake_nipyapi.api_methods["ProcessGroupsApi"]["get_process_group"] = self.get_process_group
-        fake_nipyapi.api_methods["ProcessGroupsApi"]["update_process_group"] = self.update_process_group
-        fake_nipyapi.api_methods["ParameterContextsApi"]["get_parameter_context"] = self.get_parameter_context
-        fake_nipyapi.api_methods["ParameterContextsApi"]["create_parameter_context"] = self.create_parameter_context
-        fake_nipyapi.api_methods["ParameterContextsApi"]["submit_parameter_context_update"] = self.submit_parameter_context_update
-        fake_nipyapi.api_methods["ParameterContextsApi"]["get_parameter_context_update"] = self.get_parameter_context_update
-        fake_nipyapi.api_methods["ParameterContextsApi"]["delete_update_request"] = self.delete_update_request
-        fake_nipyapi.api_methods["ParameterContextsApi"]["get_assets1"] = self.get_assets1
-        fake_nipyapi.api_methods["ParameterContextsApi"]["create_asset1"] = self.create_asset1
+        fake_nipyapi.canvas.get_process_group = self.get_process_group
+        fake_nipyapi.parameters = types.SimpleNamespace(
+            get_parameter_context=self.get_parameter_context,
+            create_parameter_context=self.create_parameter_context,
+            assign_context_to_process_group=self.assign_context_to_process_group,
+            update_parameter_context=self.update_parameter_context,
+            set_inherited_parameter_contexts=self.set_inherited_parameter_contexts,
+            upsert_parameter_to_context=self.upsert_parameter_to_context,
+            get_parameter_ownership_map=self.get_parameter_ownership_map,
+            list_assets=self.list_assets,
+            upload_asset=self.upload_asset,
+            prepare_parameter=_fake_prepare_parameter,
+            prepare_parameter_with_asset=_fake_prepare_parameter_with_asset,
+        )
 
-    def get_parameter_contexts(self, **_kwargs):
-        return types.SimpleNamespace(parameter_contexts=list(self.parameter_contexts.values()))
+    def get_process_group(self, identifier, identifier_type="name", **_kwargs):
+        assert identifier_type == "id"
+        return copy.deepcopy(self.process_groups[identifier])
 
-    def get_process_group(self, **kwargs):
-        return self.process_groups[kwargs["id"]]
+    def get_parameter_context(self, identifier, identifier_type="name", greedy=True):
+        if identifier_type == "id":
+            return copy.deepcopy(self.parameter_contexts[identifier])
+        assert greedy is False
+        matches = [copy.deepcopy(pc) for pc in self.parameter_contexts.values() if pc.component.name == identifier]
+        if not matches:
+            return None
+        return matches[0] if len(matches) == 1 else matches
 
-    def update_process_group(self, **kwargs):
+    def create_parameter_context(self, name, description=None, parameters=None, inherited_contexts=None):
+        context_id = f"pc-{len(self.parameter_contexts) + 1}"
+        context = _parameter_context(context_id, name, revision_version=0)
+        self.parameter_contexts[context_id] = context
+        self.created_parameter_contexts.append(name)
+        self.events.append(f"create-context:{name}")
+        return copy.deepcopy(context)
+
+    def assign_context_to_process_group(self, pg, context_id, cascade=False, greedy=True, identifier_type="auto"):
         self.events.append("attach-context")
-        self.update_process_group_calls.append(kwargs)
-        if self.attach_conflicts_remaining > 0:
-            self.attach_conflicts_remaining -= 1
-            raise _RevisionConflict()
-        current = self.process_groups[kwargs["id"]]
-        ref = kwargs["body"].component.parameter_context
+        self.update_process_group_calls.append({"id": pg.id, "context_id": context_id})
+        current = self.process_groups[pg.id]
+        context = self.parameter_contexts[context_id]
         updated = _process_group(
-            kwargs["id"],
+            pg.id,
             name=current.component.name,
-            context_ref=_parameter_context_ref(ref.id, ref.component.name),
+            context_ref=_parameter_context_ref(context_id, context.component.name),
             revision_version=current.revision.version + 1,
         )
-        self.process_groups[kwargs["id"]] = updated
+        self.process_groups[pg.id] = updated
         self.root_pg = updated
-        return updated
+        return copy.deepcopy(updated)
 
-    def get_parameter_context(self, **kwargs):
-        return self.parameter_contexts[kwargs["id"]]
+    def update_parameter_context(self, context):
+        return self._submit(context.id, context.component)
 
-    def create_parameter_context(self, **kwargs):
-        body = kwargs["body"]
-        context_id = f"pc-{len(self.parameter_contexts) + 1}"
-        context = _parameter_context(context_id, body.component.name, revision_version=0)
-        self.parameter_contexts[context_id] = context
-        self.created_parameter_contexts.append(body.component.name)
-        self.events.append(f"create-context:{body.component.name}")
-        return context
+    def set_inherited_parameter_contexts(self, context, contexts, mode="replace"):
+        assert mode == "append"
+        current = self.parameter_contexts[context.id]
+        references = list(current.component.inherited_parameter_contexts or []) + [
+            _parameter_context_ref(ctx.id, ctx.component.name) for ctx in contexts
+        ]
+        component = types.SimpleNamespace(
+            id=context.id, name=current.component.name, parameters=[], inherited_parameter_contexts=references,
+        )
+        return self._submit(context.id, component)
 
-    def submit_parameter_context_update(self, **kwargs):
-        context_id = kwargs["context_id"]
-        body = kwargs["body"]
+    def upsert_parameter_to_context(self, context, parameter, greedy=True, identifier_type="auto"):
+        context_id = context if isinstance(context, str) else context.id
+        current = self.parameter_contexts[context_id]
+        component = types.SimpleNamespace(
+            id=context_id, name=current.component.name, parameters=[parameter], inherited_parameter_contexts=None,
+        )
+        return self._submit(context_id, component)
+
+    def get_parameter_ownership_map(self, context_id):
+        result = {}
+        seen = set()
+
+        def walk(cid):
+            if cid in seen:
+                return
+            seen.add(cid)
+            pc = self.parameter_contexts[cid]
+            for entity in pc.component.parameters:
+                param = entity.parameter
+                if param.name not in result:
+                    result[param.name] = {
+                        "context_id": cid,
+                        "context_name": pc.component.name,
+                        "description": param.description,
+                        "sensitive": param.sensitive,
+                        "has_asset": bool(param.referenced_assets),
+                        "current_value": None if param.sensitive else param.value,
+                    }
+            for inherited in (pc.component.inherited_parameter_contexts or []):
+                walk(inherited.id)
+
+        walk(context_id)
+        return result
+
+    def list_assets(self, context_id):
+        return [
+            {"id": asset.id, "name": asset.name, "digest": None, "missing_content": asset.missing_content}
+            for asset in self.assets_by_context[context_id].values()
+        ]
+
+    def upload_asset(self, context_id, file_path=None, file_bytes=None, filename=None):
+        asset = _asset(f"asset-{self.next_asset_id}", filename, missing_content=False)
+        self.next_asset_id += 1
+        self.assets_by_context[context_id][asset.name] = asset
+        self.create_asset_calls.append({"context_id": context_id, "filename": filename, "body": file_bytes})
+        self.events.append(f"create-asset:{filename}")
+        return {"id": asset.id, "name": asset.name, "digest": None}
+
+    def _submit(self, context_id, component):
         request_id = f"req-{len(self.submit_bodies) + 1}"
         self.events.append(f"submit:{request_id}")
+        body = types.SimpleNamespace(component=copy.deepcopy(component))
         self.submit_bodies.append((context_id, body))
-        sequence = self.update_sequences.pop(0) if self.update_sequences else [types.SimpleNamespace(complete=True, failure_reason=None)]
-        last = sequence[-1]
-        if last.complete and not last.failure_reason:
-            self._apply_parameter_context_update(context_id, body)
-        self.get_update_calls.append([])
-        self.get_update_calls[-1].append(request_id)
-        self._current_sequences = getattr(self, "_current_sequences", {})
-        self._current_sequences[request_id] = list(sequence)
-        return types.SimpleNamespace(request=types.SimpleNamespace(request_id=request_id))
-
-    def get_parameter_context_update(self, **kwargs):
-        request_id = kwargs["request_id"]
-        self.get_update_calls[-1].append(request_id)
-        sequence = self._current_sequences[request_id]
-        if len(sequence) > 1:
-            status = sequence.pop(0)
-        else:
-            status = sequence[0]
-        return types.SimpleNamespace(request=status)
-
-    def delete_update_request(self, **kwargs):
-        self.deleted_update_requests.append((kwargs["context_id"], kwargs["request_id"]))
-
-    def get_assets1(self, **kwargs):
-        return types.SimpleNamespace(
-            assets=[_asset_entity(asset) for asset in self.assets_by_context[kwargs["context_id"]].values()]
-        )
-
-    def create_asset1(self, **kwargs):
-        asset = _asset(f"asset-{self.next_asset_id}", kwargs["filename"], missing_content=False)
-        self.next_asset_id += 1
-        self.assets_by_context[kwargs["context_id"]][asset.name] = asset
-        self.create_asset_calls.append(kwargs)
-        self.events.append(f"create-asset:{kwargs['filename']}")
-        return types.SimpleNamespace(asset=asset)
+        self._apply_parameter_context_update(context_id, body)
+        return copy.deepcopy(self.parameter_contexts[context_id])
 
     def _apply_parameter_context_update(self, context_id, body):
         current = self.parameter_contexts[context_id]
@@ -262,10 +304,6 @@ def _asset_spec(name="driver.jar", url="https://example.invalid/driver.jar", par
 
 def test_reconcile_root_parameter_context_creates_context_parameter_and_binding_preserving_state(fake_nipyapi, import_cd_module, monkeypatch):
     harness = _Harness()
-    harness.update_sequences = [
-        [types.SimpleNamespace(complete=True, failure_reason=None)],
-        [types.SimpleNamespace(complete=True, failure_reason=None)],
-    ]
     harness.install(fake_nipyapi)
     module, assets_module = _load_root_module(import_cd_module)
     monkeypatch.setattr(assets_module, "_download_file", lambda url: b"driver-bytes")
@@ -284,9 +322,8 @@ def test_reconcile_root_parameter_context_creates_context_parameter_and_binding_
     assert direct_parameters["Database Driver"].value is None
     assert [(ref.id, ref.name) for ref in direct_parameters["Database Driver"].referenced_assets] == [("asset-1", "driver.jar")]
     assert context.component.inherited_parameter_contexts == []
-    assert len(harness.submit_bodies) == 2
+    assert len(harness.submit_bodies) == 1
     assert harness.create_asset_calls[0]["filename"] == "driver.jar"
-    assert harness.deleted_update_requests == [(context_id, "req-1"), (context_id, "req-2")]
 
 
 def test_reconcile_root_parameter_context_uses_existing_direct_context_and_skips_healthy_bound_asset(fake_nipyapi, import_cd_module, monkeypatch):
@@ -316,13 +353,11 @@ def test_reconcile_root_parameter_context_uses_existing_direct_context_and_skips
     assert harness.submit_bodies == []
 
 
-def test_reconcile_root_parameter_context_reuses_exact_name_context_and_retries_one_revision_conflict(fake_nipyapi, import_cd_module, monkeypatch):
+def test_reconcile_root_parameter_context_reuses_exact_name_context_and_attaches_it(fake_nipyapi, import_cd_module, monkeypatch):
     harness = _Harness()
     context = _parameter_context("pc-1", "Root Parameter Context", parameters=[_parameter("Database Driver", refs=[])])
     harness.parameter_contexts[context.id] = context
     harness.assets_by_context[context.id]["driver.jar"] = _asset("asset-1", "driver.jar", missing_content=False)
-    harness.attach_conflicts_remaining = 1
-    harness.update_sequences = [[types.SimpleNamespace(complete=True, failure_reason=None)]]
     harness.install(fake_nipyapi)
     module, assets_module = _load_root_module(import_cd_module)
     monkeypatch.setattr(assets_module, "_download_file", lambda _url: pytest.fail("download should not run"))
@@ -334,7 +369,7 @@ def test_reconcile_root_parameter_context_reuses_exact_name_context_and_retries_
     )
 
     assert harness.created_parameter_contexts == []
-    assert len(harness.update_process_group_calls) == 2
+    assert harness.update_process_group_calls == [{"id": "root", "context_id": "pc-1"}]
     parameter = {entity.parameter.name: entity.parameter for entity in harness.parameter_contexts["pc-1"].component.parameters}["Database Driver"]
     assert [(ref.id, ref.name) for ref in parameter.referenced_assets] == [("asset-1", "driver.jar")]
 
@@ -392,19 +427,14 @@ def test_reconcile_root_parameter_context_rejects_duplicate_or_overlapping_decla
     assert harness.create_asset_calls == []
 
 
-def test_reconcile_root_parameter_context_reuploads_missing_content_with_legacy_asset_methods(fake_nipyapi, import_cd_module, monkeypatch):
+def test_reconcile_root_parameter_context_reuploads_missing_content(fake_nipyapi, import_cd_module, monkeypatch):
     harness = _Harness()
     context = _parameter_context("pc-1", "Attached", parameters=[_parameter("Database Driver")])
     harness.parameter_contexts[context.id] = context
     harness.root_pg = _process_group("root", context_ref=_parameter_context_ref(context.id, context.component.name))
     harness.process_groups["root"] = harness.root_pg
     harness.assets_by_context[context.id]["driver.jar"] = _asset("stale-asset", "driver.jar", missing_content=True)
-    harness.update_sequences = [[types.SimpleNamespace(complete=True, failure_reason=None)]]
     harness.install(fake_nipyapi)
-    fake_nipyapi.api_methods["ParameterContextsApi"].pop("get_assets1", None)
-    fake_nipyapi.api_methods["ParameterContextsApi"]["get_assets"] = harness.get_assets1
-    fake_nipyapi.api_methods["ParameterContextsApi"].pop("create_asset1", None)
-    fake_nipyapi.api_methods["ParameterContextsApi"]["create_asset"] = harness.create_asset1
     module, assets_module = _load_root_module(import_cd_module)
     monkeypatch.setattr(assets_module, "_download_file", lambda _url: b"replacement")
 
@@ -417,51 +447,6 @@ def test_reconcile_root_parameter_context_reuploads_missing_content_with_legacy_
     parameter = {entity.parameter.name: entity.parameter for entity in harness.parameter_contexts[context.id].component.parameters}["Database Driver"]
     assert harness.create_asset_calls[0]["body"] == b"replacement"
     assert [(ref.id, ref.name) for ref in parameter.referenced_assets] == [("asset-1", "driver.jar")]
-
-
-def test_reconcile_root_parameter_context_timeout_cleans_update_request(fake_nipyapi, import_cd_module, monkeypatch):
-    harness = _Harness()
-    context = _parameter_context("pc-1", "Attached", parameters=[_parameter("Database Driver")])
-    harness.parameter_contexts[context.id] = context
-    harness.root_pg = _process_group("root", context_ref=_parameter_context_ref(context.id, context.component.name))
-    harness.process_groups["root"] = harness.root_pg
-    harness.assets_by_context[context.id]["driver.jar"] = _asset("asset-1", "driver.jar", missing_content=False)
-    harness.update_sequences = [[types.SimpleNamespace(complete=False, failure_reason=None)]]
-    harness.install(fake_nipyapi)
-    module, assets_module = _load_root_module(import_cd_module)
-    monkeypatch.setattr(assets_module.time, "sleep", lambda _seconds: None)
-    now = iter([0, 61])
-    monkeypatch.setattr(assets_module.time, "time", lambda: next(now))
-
-    with pytest.raises(RuntimeError, match="timed out"):
-        module.reconcile_root_parameter_context(
-            {"assets": [_asset_spec()]},
-            runtime_url="https://example.invalid/nifi-api",
-            nifi_pat="token",
-        )
-
-    assert harness.deleted_update_requests == [(context.id, "req-1")]
-
-
-def test_reconcile_root_parameter_context_failure_cleans_update_request(fake_nipyapi, import_cd_module):
-    harness = _Harness()
-    context = _parameter_context("pc-1", "Attached", parameters=[_parameter("Database Driver")])
-    harness.parameter_contexts[context.id] = context
-    harness.root_pg = _process_group("root", context_ref=_parameter_context_ref(context.id, context.component.name))
-    harness.process_groups["root"] = harness.root_pg
-    harness.assets_by_context[context.id]["driver.jar"] = _asset("asset-1", "driver.jar", missing_content=False)
-    harness.update_sequences = [[types.SimpleNamespace(complete=True, failure_reason="boom")]]
-    harness.install(fake_nipyapi)
-    module, _assets_module = _load_root_module(import_cd_module)
-
-    with pytest.raises(RuntimeError, match="boom"):
-        module.reconcile_root_parameter_context(
-            {"assets": [_asset_spec()]},
-            runtime_url="https://example.invalid/nifi-api",
-            nifi_pat="token",
-        )
-
-    assert harness.deleted_update_requests == [(context.id, "req-1")]
 
 
 def test_reconcile_root_parameter_context_adds_inheritance_additively_and_preserves_existing(fake_nipyapi, import_cd_module):
@@ -865,7 +850,6 @@ def test_reconcile_flow_assets_still_targets_parameter_owner_context(fake_nipyap
         name="Example Flow",
         context_ref=_parameter_context_ref(direct_context.id, direct_context.component.name),
     )
-    harness.update_sequences = [[types.SimpleNamespace(complete=True, failure_reason=None)]]
     harness.install(fake_nipyapi)
     module = _load_assets_module(import_cd_module)
     monkeypatch.setattr(module, "_download_file", lambda _url: b"flow-driver")

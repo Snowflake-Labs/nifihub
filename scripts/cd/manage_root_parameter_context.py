@@ -20,10 +20,9 @@ import nipyapi
 
 from manage_assets import (
     _component_name,
+    _direct_parameter,
     _entity_id,
-    _is_revision_conflict,
     _reconcile_asset_reference,
-    _submit_parameter_context_update,
     _validate_asset_specs,
 )
 from manage_flows import configure_nifi
@@ -32,16 +31,6 @@ from safe_exceptions import format_safe_exception
 
 
 ROOT_PARAMETER_CONTEXT_NAME = "Root Parameter Context"
-
-
-def _parameter_context_ref(context_id, context_name):
-    return nipyapi.nifi.ParameterContextReferenceEntity(
-        id=context_id,
-        component=nipyapi.nifi.ParameterContextReferenceDTO(
-            id=context_id,
-            name=context_name,
-        ),
-    )
 
 
 def _validate_root_parameter_context_spec(spec):
@@ -57,73 +46,39 @@ def _validate_root_parameter_context_spec(spec):
         )
 
 
-def _create_parameter_context(name):
-    api = nipyapi.nifi.ParameterContextsApi()
-    body = nipyapi.nifi.ParameterContextEntity(
-        revision=nipyapi.nifi.RevisionDTO(version=0),
-        component=nipyapi.nifi.ParameterContextDTO(name=name, parameters=[]),
-    )
-    try:
-        context = api.create_parameter_context(body=body)
-    except Exception as exc:
-        raise RuntimeError(
-            f"[root-parameter-context] Failed to create parameter context '{name}': {format_safe_exception(exc)}"
-        ) from None
-    print(f"[root-parameter-context] Created parameter context '{name}' (id={_entity_id(context)})")
-    return context
-
-
 def _get_root_process_group():
     root_id = nipyapi.canvas.get_root_pg_id()
     try:
-        return nipyapi.nifi.ProcessGroupsApi().get_process_group(id=root_id)
+        return nipyapi.canvas.get_process_group(root_id, "id")
     except Exception as exc:
         raise RuntimeError(
             f"[root-parameter-context] Failed to load root process group '{root_id}': {format_safe_exception(exc)}"
         ) from None
 
 
-def _attach_parameter_context_to_process_group(pg, context):
-    pg_api = nipyapi.nifi.ProcessGroupsApi()
-    body = nipyapi.nifi.ProcessGroupEntity(
-        id=_entity_id(pg),
-        revision=pg.revision,
-        component=nipyapi.nifi.ProcessGroupDTO(
-            id=_entity_id(pg),
-            parameter_context=_parameter_context_ref(_entity_id(context), _component_name(context)),
-        ),
-    )
-    return pg_api.update_process_group(id=_entity_id(pg), body=body)
-
-
 def _ensure_root_parameter_context():
     context = _find_parameter_context_by_name(ROOT_PARAMETER_CONTEXT_NAME)
-    created = False
+    source = "existing"
     if context is None:
-        context = _create_parameter_context(ROOT_PARAMETER_CONTEXT_NAME)
-        created = True
-
-    for attempt in range(2):
-        root_pg = _get_root_process_group()
-        direct_context = getattr(root_pg.component, "parameter_context", None)
-        if direct_context:
-            return direct_context.id
         try:
-            _attach_parameter_context_to_process_group(root_pg, context)
-            print(
-                f"[root-parameter-context] Attached parameter context '{_component_name(context)}' to root process group"
-            )
-            return _entity_id(context)
+            context = nipyapi.parameters.create_parameter_context(ROOT_PARAMETER_CONTEXT_NAME)
         except Exception as exc:
-            if attempt == 0 and _is_revision_conflict(exc):
-                continue
-            action = "retry attach" if attempt else "attach"
-            source = "created" if created else "existing"
             raise RuntimeError(
-                "[root-parameter-context] Failed to "
-                f"{action} {source} parameter context '{_component_name(context)}' to root process group: "
+                f"[root-parameter-context] Failed to create parameter context '{ROOT_PARAMETER_CONTEXT_NAME}': "
                 f"{format_safe_exception(exc)}"
             ) from None
+        source = "created"
+        print(f"[root-parameter-context] Created parameter context '{ROOT_PARAMETER_CONTEXT_NAME}' (id={_entity_id(context)})")
+
+    root_pg = _get_root_process_group()
+    try:
+        nipyapi.parameters.assign_context_to_process_group(root_pg, _entity_id(context), identifier_type="id")
+    except Exception as exc:
+        raise RuntimeError(
+            f"[root-parameter-context] Failed to attach {source} parameter context '{_component_name(context)}' "
+            f"to root process group: {format_safe_exception(exc)}"
+        ) from None
+    print(f"[root-parameter-context] Attached parameter context '{_component_name(context)}' to root process group")
     return _entity_id(context)
 
 
@@ -133,53 +88,6 @@ def _resolve_root_context_id():
     if direct_context:
         return direct_context.id
     return _ensure_root_parameter_context()
-
-
-def _submit_root_context_update(context_id, body, action):
-    _submit_parameter_context_update(context_id, body, action)
-    api = nipyapi.nifi.ParameterContextsApi()
-    return api.get_parameter_context(id=context_id)
-
-
-def _update_direct_parameter_context(context_id, mutate_fn, action):
-    api = nipyapi.nifi.ParameterContextsApi()
-    pc = api.get_parameter_context(id=context_id)
-    current = {p.parameter.name: p.parameter for p in (pc.component.parameters or [])}
-    updated = mutate_fn(current)
-    body = nipyapi.nifi.ParameterContextEntity(
-        id=context_id,
-        revision=pc.revision,
-        component=nipyapi.nifi.ParameterContextDTO(
-            id=context_id,
-            name=pc.component.name,
-            parameters=[nipyapi.nifi.ParameterEntity(parameter=param) for param in updated],
-            inherited_parameter_contexts=list(pc.component.inherited_parameter_contexts or []),
-        ),
-    )
-    refreshed = _submit_root_context_update(context_id, body, action)
-    direct = {p.parameter.name: p.parameter for p in (refreshed.component.parameters or [])}
-    return refreshed, direct
-
-
-def _create_missing_direct_parameter(context_id, context_name, param_name):
-    def mutate(current):
-        if param_name in current:
-            return []
-        return [
-            nipyapi.nifi.ParameterDTO(
-                name=param_name,
-                value=None,
-                sensitive=False,
-                referenced_assets=[],
-            )
-        ]
-
-    _update_direct_parameter_context(
-        context_id,
-        mutate,
-        f"create parameter '{param_name}' in context '{context_name}'",
-    )
-    print(f"[root-parameter-context] Created direct asset parameter '{param_name}' in context '{context_name}'")
 
 
 def _validate_direct_parameter(param, context_name, param_name):
@@ -199,21 +107,6 @@ def _validate_direct_parameter(param, context_name, param_name):
         )
 
 
-def _ensure_direct_root_parameter(context_id, param_name):
-    api = nipyapi.nifi.ParameterContextsApi()
-    pc = api.get_parameter_context(id=context_id)
-    context_name = pc.component.name
-    direct = {p.parameter.name: p.parameter for p in (pc.component.parameters or [])}
-    param = direct.get(param_name)
-    if param is None:
-        _create_missing_direct_parameter(context_id, context_name, param_name)
-        pc = api.get_parameter_context(id=context_id)
-        direct = {p.parameter.name: p.parameter for p in (pc.component.parameters or [])}
-        param = direct[param_name]
-    _validate_direct_parameter(param, context_name, param_name)
-    return pc, param
-
-
 def _resolve_provider_context_names(pattern, provider_context_names):
     names = list(provider_context_names or [])
     if not pattern:
@@ -228,55 +121,37 @@ def _add_inherited_parameter_contexts(context_id, context_names):
     if not context_names:
         return
 
-    api = nipyapi.nifi.ParameterContextsApi()
-    pc = api.get_parameter_context(id=context_id)
-    existing_inherited = list(pc.component.inherited_parameter_contexts or [])
-    existing_ids = {ctx.id for ctx in existing_inherited}
-    added = []
-
+    pc = nipyapi.parameters.get_parameter_context(context_id, identifier_type="id")
+    existing_ids = {ctx.id for ctx in (pc.component.inherited_parameter_contexts or [])}
+    to_add = []
     for ctx_name in context_names:
         ctx = _find_parameter_context_by_name(ctx_name)
         if not ctx:
             print(f"[root-parameter-context] WARNING: parameter context '{ctx_name}' not found - skipping inheritance")
-            continue
-        if ctx.id in existing_ids:
+        elif ctx.id in existing_ids:
             print(f"[root-parameter-context] '{ctx_name}' already inherited by '{pc.component.name}'")
-            continue
-        existing_inherited.append(_parameter_context_ref(ctx.id, ctx_name))
-        existing_ids.add(ctx.id)
-        added.append(ctx_name)
+        else:
+            to_add.append(ctx)
+            existing_ids.add(ctx.id)
 
-    if not added:
+    if not to_add:
         print(f"[root-parameter-context] No new inherited contexts to add for '{pc.component.name}'")
         return
 
-    body = nipyapi.nifi.ParameterContextEntity(
-        id=context_id,
-        revision=pc.revision,
-        component=nipyapi.nifi.ParameterContextDTO(
-            id=context_id,
-            name=pc.component.name,
-            parameters=[],
-            inherited_parameter_contexts=existing_inherited,
-        ),
-    )
-    _submit_root_context_update(context_id, body, f"add inherited contexts to '{pc.component.name}'")
-    print(f"[root-parameter-context] Added inherited contexts {added} to '{pc.component.name}'")
+    nipyapi.parameters.set_inherited_parameter_contexts(pc, to_add, mode="append")
+    print(f"[root-parameter-context] Added inherited contexts {[c.component.name for c in to_add]} to '{pc.component.name}'")
 
 
 def _desired_parameter_dto(name, value):
-    kwargs = {"name": name, "value": value, "sensitive": False}
-    if value is None:
-        kwargs["value_removed"] = True
-    return nipyapi.nifi.ParameterDTO(**kwargs)
+    # None clears the value (sent as value_removed)
+    return nipyapi.parameters.prepare_parameter(name, value)
 
 
 def _plan_direct_parameter_changes(context_id, desired_parameters):
     if not desired_parameters:
         return {}
 
-    api = nipyapi.nifi.ParameterContextsApi()
-    pc = api.get_parameter_context(id=context_id)
+    pc = nipyapi.parameters.get_parameter_context(context_id, identifier_type="id")
     current = {p.parameter.name: p.parameter for p in (pc.component.parameters or [])}
 
     for name in desired_parameters:
@@ -317,28 +192,19 @@ def _reconcile_direct_parameters(context_id, desired_parameters, planned_changes
     if not changes:
         changes = _plan_direct_parameter_changes(context_id, desired_parameters)
 
+    pc = nipyapi.parameters.get_parameter_context(context_id, identifier_type="id")
     if not changes:
-        api = nipyapi.nifi.ParameterContextsApi()
-        pc = api.get_parameter_context(id=context_id)
         print(f"[root-parameter-context] Direct parameters already up-to-date for '{pc.component.name}'")
         return
 
-    api = nipyapi.nifi.ParameterContextsApi()
-    pc = api.get_parameter_context(id=context_id)
-    current = {p.parameter.name: p.parameter for p in (pc.component.parameters or [])}
-    updated = [_desired_parameter_dto(name, value) for name, value in changes.items()]
-
-    body = nipyapi.nifi.ParameterContextEntity(
-        id=context_id,
-        revision=pc.revision,
-        component=nipyapi.nifi.ParameterContextDTO(
-            id=context_id,
-            name=pc.component.name,
-            parameters=[nipyapi.nifi.ParameterEntity(parameter=param) for param in updated],
-            inherited_parameter_contexts=list(pc.component.inherited_parameter_contexts or []),
-        ),
-    )
-    _submit_root_context_update(context_id, body, f"update direct parameters in '{pc.component.name}'")
+    pc.component.parameters = [_desired_parameter_dto(name, value) for name, value in changes.items()]
+    pc.component.inherited_parameter_contexts = None
+    try:
+        nipyapi.parameters.update_parameter_context(pc)
+    except Exception as exc:
+        raise RuntimeError(
+            f"[root-parameter-context] Failed to update direct parameters in '{pc.component.name}': {format_safe_exception(exc)}"
+        ) from None
     print(f"[root-parameter-context] Updated {len(changes)} direct parameter(s) in '{pc.component.name}'")
 
 
@@ -347,7 +213,9 @@ def _reconcile_root_assets(context_id, assets_spec):
         asset_name = asset_spec["name"]
         asset_url = asset_spec["url"]
         param_name = asset_spec["parameter"]
-        _pc, param_dto = _ensure_direct_root_parameter(context_id, param_name)
+        pc, param_dto = _direct_parameter(context_id, param_name)
+        if param_dto is not None:
+            _validate_direct_parameter(param_dto, pc.component.name, param_name)
         _reconcile_asset_reference(context_id, param_name, param_dto, asset_name, asset_url)
 
 

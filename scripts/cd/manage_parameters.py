@@ -17,7 +17,6 @@
 import json
 import os
 import re
-import time
 from collections import defaultdict
 
 import nipyapi
@@ -68,91 +67,40 @@ def resolve_value(value):
 
 def _build_param_map(pc_id):
     """Return {param_name: (context_id, current_value)} for a PC and all inherited PCs.
-    Direct PC parameters take precedence over inherited ones.
+    Direct PC parameters take precedence over inherited ones. Sensitive values read as None.
     """
-    api = nipyapi.nifi.ParameterContextsApi()
-    result = {}
-    seen = set()
-
-    def walk(cid):
-        if cid in seen:
-            return
-        seen.add(cid)
-        pc = api.get_parameter_context(id=cid)
-        for p in (pc.component.parameters or []):
-            param = p.parameter
-            if param.name not in result:
-                result[param.name] = (cid, param.value)
-        for inherited in (pc.component.inherited_parameter_contexts or []):
-            walk(inherited.id)
-
-    walk(pc_id)
-    return result
+    return {
+        name: (info["context_id"], info["current_value"])
+        for name, info in nipyapi.parameters.get_parameter_ownership_map(pc_id).items()
+    }
 
 
 def _apply_context_updates(context_id, changes):
-    """Merge changes into a parameter context and submit an async update request."""
-    api = nipyapi.nifi.ParameterContextsApi()
-    pc = api.get_parameter_context(id=context_id)
+    """Write changed parameter values to one context in a single update request.
 
+    NiFi's update is partial, so only the changed parameters are sent; parameters
+    bound to an asset keep their binding and are not overwritten with a value.
+    """
+    pc = nipyapi.parameters.get_parameter_context(context_id, identifier_type="id")
     current = {p.parameter.name: p.parameter for p in (pc.component.parameters or [])}
-
     updated = []
-    for name, param in current.items():
-        has_asset = bool(param.referenced_assets)
-        if name in changes:
-            if has_asset:
-                print(f"[params] Skipping '{name}' — bound to asset, not overwriting with value")
-                updated.append(nipyapi.nifi.ParameterEntity(parameter=param))
-                continue
-            updated.append(nipyapi.nifi.ParameterEntity(
-                parameter=nipyapi.nifi.ParameterDTO(
-                    name=name,
-                    value=changes[name],
-                    sensitive=param.sensitive,
-                    description=param.description,
-                )
-            ))
-            display = "***" if param.sensitive else repr(changes[name])
-            print(f"[params]   '{name}' -> {display}")
-        else:
-            if bool(param.referenced_assets):
-                updated.append(nipyapi.nifi.ParameterEntity(
-                    parameter=nipyapi.nifi.ParameterDTO(
-                        name=name,
-                        sensitive=param.sensitive,
-                        description=param.description,
-                        referenced_assets=param.referenced_assets,
-                    )
-                ))
-            else:
-                updated.append(nipyapi.nifi.ParameterEntity(parameter=param))
-
-    body = nipyapi.nifi.ParameterContextEntity(
-        id=context_id,
-        revision=pc.revision,
-        component=nipyapi.nifi.ParameterContextDTO(
-            id=context_id,
-            name=pc.component.name,
-            parameters=updated,
-            inherited_parameter_contexts=pc.component.inherited_parameter_contexts,
-        ),
-    )
-
-    req = api.submit_parameter_context_update(context_id=context_id, body=body)
-    request_id = req.request.request_id
-
-    while True:
-        time.sleep(1)
-        status = api.get_parameter_context_update(context_id=context_id, request_id=request_id)
-        if status.request.complete:
-            if status.request.failure_reason:
-                api.delete_update_request(context_id=context_id, request_id=request_id)
-                raise RuntimeError(f"[params] Parameter context update failed: {status.request.failure_reason}")
-            break
-
-    api.delete_update_request(context_id=context_id, request_id=request_id)
-    print(f"[params] Context '{pc.component.name}' updated ({len(changes)} change(s))")
+    for name, value in changes.items():
+        param = current.get(name)
+        if param is not None and param.referenced_assets:
+            print(f"[params] Skipping '{name}' — bound to asset, not overwriting with value")
+            continue
+        sensitive = bool(param and param.sensitive)
+        updated.append(nipyapi.parameters.prepare_parameter(
+            name, value, description=param.description if param else None, sensitive=sensitive,
+        ))
+        display = "***" if sensitive else repr(value)
+        print(f"[params]   '{name}' -> {display}")
+    if not updated:
+        return
+    pc.component.parameters = updated
+    pc.component.inherited_parameter_contexts = None
+    nipyapi.parameters.update_parameter_context(pc)
+    print(f"[params] Context '{pc.component.name}' updated ({len(updated)} change(s))")
 
 
 def reconcile_flow_parameters(pg_id, desired_params, pg_name=""):
@@ -163,8 +111,7 @@ def reconcile_flow_parameters(pg_id, desired_params, pg_name=""):
     if not desired_params:
         return
 
-    pg = nipyapi.nifi.ProcessGroupsApi().get_process_group(id=pg_id)
-    pc_ref = pg.component.parameter_context
+    pc_ref = _flow_parameter_context(pg_id)
     if not pc_ref:
         print(f"[params] '{pg_name or pg_id}' has no parameter context — skipping")
         return
@@ -181,12 +128,8 @@ def reconcile_flow_parameters(pg_id, desired_params, pg_name=""):
         new_str = str(resolved) if resolved is not None else None
         if current_value != new_str:
             groups[context_id][param_name] = new_str
-        else:
-            pass  # already printed below
-            if not new_str:  # skip noisy "already at desired value" for intentionally-unset params
-                pass
-            else:
-                print(f"[params] '{param_name}' already at desired value")
+        elif new_str:
+            print(f"[params] '{param_name}' already at desired value")
 
     if not groups:
         print(f"[params] '{pg_name or pg_id}' all parameters up-to-date")
@@ -207,77 +150,45 @@ def reconcile_parameters(flows_with_params, runtime_url, nifi_pat):
         reconcile_flow_parameters(pg_id, desired, pg_name=flow_spec["name"])
 
 
+def _flow_parameter_context(pg_id):
+    pg = nipyapi.canvas.get_process_group(pg_id, "id")
+    return pg.component.parameter_context
+
+
 def _find_parameter_context_by_name(name):
-    api = nipyapi.nifi.FlowApi()
-    pcs = api.get_parameter_contexts()
-    for pc in (pcs.parameter_contexts or []):
-        if pc.component.name == name:
-            return pc
-    return None
+    """Return the parameter context with this exact name, or None; several raise."""
+    pc = nipyapi.parameters.get_parameter_context(name, identifier_type="name", greedy=False)
+    if isinstance(pc, list):
+        raise RuntimeError(f"Several parameter contexts are named '{name}'")
+    return pc
 
 
 def add_inherited_parameter_contexts(pg_id, context_names, pg_name=""):
+    """Append contexts to the inheritance of a flow's parameter context, lowest precedence."""
     if not context_names:
         return
-    pg = nipyapi.nifi.ProcessGroupsApi().get_process_group(id=pg_id)
-    pc_ref = pg.component.parameter_context
+    pc_ref = _flow_parameter_context(pg_id)
     if not pc_ref:
         print(f"[params] '{pg_name or pg_id}' has no parameter context — cannot add inheritance")
         return
 
-    api = nipyapi.nifi.ParameterContextsApi()
-    pc = api.get_parameter_context(id=pc_ref.id)
-    existing_inherited = list(pc.component.inherited_parameter_contexts or [])
-    existing_ids = {ipc.id for ipc in existing_inherited}
-
-    added = []
+    pc = nipyapi.parameters.get_parameter_context(pc_ref.id, identifier_type="id")
+    existing_ids = {ipc.id for ipc in (pc.component.inherited_parameter_contexts or [])}
+    to_add = []
     for ctx_name in context_names:
         ctx = _find_parameter_context_by_name(ctx_name)
         if not ctx:
             print(f"[params] WARNING: parameter context '{ctx_name}' not found — skipping inheritance")
-            continue
-        if ctx.id in existing_ids:
+        elif ctx.id in existing_ids:
             print(f"[params] '{ctx_name}' already inherited by '{pc.component.name}'")
-            continue
-        existing_inherited.append(nipyapi.nifi.ParameterContextReferenceEntity(
-            id=ctx.id,
-            component=nipyapi.nifi.ParameterContextReferenceDTO(id=ctx.id, name=ctx_name),
-        ))
-        added.append(ctx_name)
+        else:
+            to_add.append(ctx)
 
-    if not added:
+    if not to_add:
         print(f"[params] No new inherited contexts to add for '{pg_name or pg_id}'")
         return
-
-    params = []
-    for p in (pc.component.parameters or []):
-        param = p.parameter
-        if getattr(param, 'referenced_assets', None):
-            param.value = None
-        params.append(nipyapi.nifi.ParameterEntity(parameter=param))
-
-    body = nipyapi.nifi.ParameterContextEntity(
-        id=pc_ref.id,
-        revision=pc.revision,
-        component=nipyapi.nifi.ParameterContextDTO(
-            id=pc_ref.id,
-            name=pc.component.name,
-            parameters=params,
-            inherited_parameter_contexts=existing_inherited,
-        ),
-    )
-    req = api.submit_parameter_context_update(context_id=pc_ref.id, body=body)
-    request_id = req.request.request_id
-    while True:
-        time.sleep(1)
-        status = api.get_parameter_context_update(context_id=pc_ref.id, request_id=request_id)
-        if status.request.complete:
-            if status.request.failure_reason:
-                api.delete_update_request(context_id=pc_ref.id, request_id=request_id)
-                raise RuntimeError(f"[params] Inheritance update failed: {status.request.failure_reason}")
-            break
-    api.delete_update_request(context_id=pc_ref.id, request_id=request_id)
-    print(f"[params] Added inherited contexts {added} to '{pc.component.name}'")
+    nipyapi.parameters.set_inherited_parameter_contexts(pc, to_add, mode="append")
+    print(f"[params] Added inherited contexts {[c.component.name for c in to_add]} to '{pc.component.name}'")
 
 
 def apply_parameter_overrides(pg_id, overrides, pg_name=""):
@@ -285,27 +196,16 @@ def apply_parameter_overrides(pg_id, overrides, pg_name=""):
     if not overrides:
         return
 
-    pg = nipyapi.nifi.ProcessGroupsApi().get_process_group(id=pg_id)
-    pc_ref = pg.component.parameter_context
+    pc_ref = _flow_parameter_context(pg_id)
     if not pc_ref:
         print(f"[params] '{pg_name or pg_id}' has no parameter context — skipping overrides")
         return
 
-    param_map = _build_param_map(pc_ref.id)
+    ownership = nipyapi.parameters.get_parameter_ownership_map(pc_ref.id)
 
     for param_name, value in overrides.items():
         resolved = resolve_value(value)
-        is_sensitive = False
-        if param_name in param_map:
-            ctx_id, _ = param_map[param_name]
-            if ctx_id != pc_ref.id:
-                api = nipyapi.nifi.ParameterContextsApi()
-                inherited_pc = api.get_parameter_context(id=ctx_id)
-                for p in (inherited_pc.component.parameters or []):
-                    if p.parameter.name == param_name:
-                        is_sensitive = p.parameter.sensitive
-                        break
-
+        is_sensitive = bool(ownership.get(param_name, {}).get("sensitive"))
         param = nipyapi.parameters.prepare_parameter(
             name=param_name,
             value=resolved,
