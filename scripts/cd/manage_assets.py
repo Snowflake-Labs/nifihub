@@ -104,11 +104,14 @@ def _upload_asset(context_id, filename, data):
     return asset
 
 
-def _bind_asset_to_parameter(context_id, param_name, asset_id, asset_name, description=None):
+def _bind_asset_to_parameter(context_id, param_name, asset_id, asset_name, description=None, sensitive=None):
     print(f"[assets] Binding parameter '{param_name}' -> asset '{asset_name}' (id={asset_id})")
     param = nipyapi.parameters.prepare_parameter_with_asset(
         param_name, asset_id=asset_id, asset_name=asset_name, description=description,
     )
+    if sensitive is not None:
+        # keep the live sensitivity; NiFi refuses a change of sensitivity
+        param.parameter.sensitive = sensitive
     try:
         nipyapi.parameters.upsert_parameter_to_context(context_id, param, identifier_type="id")
     except Exception as exc:
@@ -127,6 +130,7 @@ def _reconcile_asset_reference(context_id, param_name, param_dto, asset_name, as
     existing = {a["name"]: a for a in nipyapi.parameters.list_assets(context_id)}
     existing_asset = existing.get(asset_name)
     description = getattr(param_dto, "description", None)
+    sensitive = getattr(param_dto, "sensitive", None)
 
     if existing_asset and not existing_asset["missing_content"]:
         print(f"[assets] Asset '{asset_name}' already exists (id={existing_asset['id']}) — skipping upload")
@@ -134,12 +138,12 @@ def _reconcile_asset_reference(context_id, param_name, param_dto, asset_name, as
         if refs and refs[0].id == existing_asset["id"] and refs[0].name == asset_name:
             print(f"[assets] Parameter '{param_name}' already bound to asset '{asset_name}'")
             return
-        _bind_asset_to_parameter(context_id, param_name, existing_asset["id"], asset_name, description)
+        _bind_asset_to_parameter(context_id, param_name, existing_asset["id"], asset_name, description, sensitive)
         return
 
     data = _download_file(asset_url)
     asset = _upload_asset(context_id, asset_name, data)
-    _bind_asset_to_parameter(context_id, param_name, asset["id"], asset_name, description)
+    _bind_asset_to_parameter(context_id, param_name, asset["id"], asset_name, description, sensitive)
 
 
 def reconcile_flow_assets(pg_id, assets_spec, pg_name=""):

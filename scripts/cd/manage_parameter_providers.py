@@ -121,7 +121,8 @@ def _remove_provided_contexts_from_inheritance(pp):
         if inherited:
             nipyapi.parameters.set_inherited_parameter_contexts(ctx, [ref.id for ref in inherited], mode="remove",
                                                                 identifier_type="id")
-            print(f"[pp] Removed {[ref.component.name for ref in inherited]} from the inheritance of '{ctx.component.name}'")
+            names = [getattr(ref.component, "name", None) or ref.id for ref in inherited]
+            print(f"[pp] Removed {names} from the inheritance of '{ctx.component.name}'")
 
 
 def delete_parameter_providers(pp_specs, runtime_url, nifi_pat, nifi_auth=None):

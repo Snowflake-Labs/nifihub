@@ -167,6 +167,8 @@ class _Harness:
         return self._submit(context_id, component)
 
     def get_parameter_ownership_map(self, context_id):
+        # nipyapi's contract: a name is owned by the first context defining it,
+        # the context itself, then inherited contexts in order.
         result = {}
         seen = set()
 
@@ -863,3 +865,20 @@ def test_reconcile_flow_assets_still_targets_parameter_owner_context(fake_nipyap
     assert harness.create_asset_calls[0]["context_id"] == "pc-shared"
     parameter = {entity.parameter.name: entity.parameter for entity in harness.parameter_contexts["pc-shared"].component.parameters}["Database Driver"]
     assert [(ref.id, ref.name) for ref in parameter.referenced_assets] == [("asset-1", "driver.jar")]
+
+
+def test_reconcile_flow_assets_keeps_parameter_sensitivity_when_binding(fake_nipyapi, import_cd_module, monkeypatch):
+    harness = _Harness()
+    context = _parameter_context("pc-flow", "Flow", parameters=[_parameter("Database Driver", sensitive=True)])
+    harness.parameter_contexts[context.id] = context
+    harness.process_groups["flow-pg"] = _process_group(
+        "flow-pg", name="Example Flow", context_ref=_parameter_context_ref(context.id, context.component.name),
+    )
+    harness.install(fake_nipyapi)
+    module = _load_assets_module(import_cd_module)
+    monkeypatch.setattr(module, "_download_file", lambda _url: b"flow-driver")
+
+    module.reconcile_flow_assets("flow-pg", [_asset_spec()], pg_name="Example Flow")
+
+    sent = harness.submit_bodies[0][1].component.parameters[0].parameter
+    assert sent.sensitive is True
