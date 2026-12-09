@@ -33,50 +33,16 @@ import glob
 import os
 import re
 import sys
-import time
-import zipfile
 
 import nipyapi
 
 
-def _read_nar_coordinates(nar_path):
-    """Extract (group, artifact, version) from a NAR's MANIFEST.MF."""
-    with zipfile.ZipFile(nar_path) as zf:
-        manifest = zf.read("META-INF/MANIFEST.MF").decode("utf-8")
-    coords = {}
-    for line in manifest.splitlines():
-        for key, field in [("Nar-Group:", "group"), ("Nar-Id:", "artifact"), ("Nar-Version:", "version")]:
-            if line.startswith(key):
-                coords[field] = line[len(key):].strip()
-    return coords.get("group"), coords.get("artifact"), coords.get("version")
-
-
-def _get_installed_nars(api):
-    """Return a dict mapping (group, artifact, version) -> nar_id for all installed NARs."""
-    result = api.get_nar_summaries()
-    installed = {}
-    for entry in (result.nar_summaries or []):
-        s = entry.nar_summary
-        if s.state and s.state.lower() == "installed" and s.coordinate:
-            key = (s.coordinate.group, s.coordinate.artifact, s.coordinate.version)
-            installed[key] = s.identifier
-    return installed
-
-
-def _wait_for_nar_install(api, nar_id, timeout=15):
-    """Poll until a NAR reaches Installed state or timeout."""
-    deadline = time.time() + timeout
-    state = None
-    while time.time() < deadline:
-        summary = api.get_nar_summary(nar_id)
-        state = summary.nar_summary.state or ""
-        if state.lower() == "installed":
-            return summary
-        if state.lower() in ("failed", "missing"):
-            msg = summary.nar_summary.failure_message or "unknown error"
-            raise Exception("NAR %s install failed (%s): %s" % (nar_id, state, msg))
-        time.sleep(1)
-    raise Exception("Timed out waiting for NAR %s to install (last state: %s)" % (nar_id, state))
+def _installed_nar(group, artifact, version):
+    """Return the installed NAR with this exact coordinate, or None."""
+    nar = nipyapi.extensions.get_nar_by_coordinate(group, artifact, version)
+    if nar is not None and (nar.state or "").lower() == "installed":
+        return nar
+    return None
 
 
 def upload_nars(nar_dir, runtime_url, pat):
@@ -92,33 +58,23 @@ def upload_nars(nar_dir, runtime_url, pat):
         return []
 
     print("Found %d NAR(s) to upload" % len(nar_files), file=sys.stderr)
-    api = nipyapi.nifi.ControllerApi()
-
-    installed = _get_installed_nars(api)
     uploaded_ids = []
 
     for nar_path in nar_files:
         filename = os.path.basename(nar_path)
-        group, artifact, version = _read_nar_coordinates(nar_path)
-        coords = (group, artifact, version)
+        coord = nipyapi.extensions.read_nar_coordinate(file_path=nar_path)
+        group, artifact, version = coord["group"], coord["artifact"], coord["version"]
         print("Processing %s (%s:%s:%s) ..." % (filename, group, artifact, version), file=sys.stderr)
 
-        if coords in installed:
-            print("  Already installed (id: %s), skipping." % installed[coords], file=sys.stderr)
+        existing = _installed_nar(group, artifact, version)
+        if existing is not None:
+            print("  Already installed (id: %s), skipping." % existing.identifier, file=sys.stderr)
             continue
 
-        with open(nar_path, "rb") as fh:
-            result = api.upload_nar(body=fh.read(), filename=filename)
-
-        nar_id = result.nar_summary.identifier
-        state = result.nar_summary.state or ""
-        print("  Uploaded — id: %s, state: %s" % (nar_id, state), file=sys.stderr)
-
-        if state.lower() != "installed":
-            print("  Waiting for install ...", file=sys.stderr)
-            _wait_for_nar_install(api, nar_id)
-
-        print("  Installed.", file=sys.stderr)
+        print("  Uploading and waiting for install ...", file=sys.stderr)
+        nar = nipyapi.extensions.upload_nar(file_path=nar_path)
+        nar_id = nar.identifier
+        print("  Installed — id: %s" % nar_id, file=sys.stderr)
         uploaded_ids.append(nar_id)
         print(nar_id)
 

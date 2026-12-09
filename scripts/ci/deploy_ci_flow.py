@@ -33,7 +33,6 @@ import os
 import re
 import sys
 import tempfile
-import uuid
 
 import requests
 
@@ -139,16 +138,8 @@ def upload_flow(flow_path):
 
     root_pg_id = get_root_pg_id()
 
-    filename = os.path.basename(flow_path)
-    with open(flow_path, "rb") as fh:
-        file_tuple = (filename, fh.read(), "application/json")
-    result = nipyapi.nifi.ProcessGroupsApi().upload_process_group(
-        id=root_pg_id,
-        file=file_tuple,
-        group_name=group_name,
-        position_x="0.0",
-        position_y="0.0",
-        client_id=str(uuid.uuid4()),
+    result = nipyapi.versioning.import_process_group_definition(
+        root_pg_id, file_path=flow_path, identifier_type="id"
     )
 
     pg_id = result.id

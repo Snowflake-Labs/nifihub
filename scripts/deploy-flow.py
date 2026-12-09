@@ -26,10 +26,8 @@ The runtime URL should be the instance base path (without /nifi/ or /nifi-api).
 
 import argparse
 import json
-import os
 import re
 import sys
-import uuid
 
 import nipyapi
 
@@ -39,7 +37,7 @@ def _collect_components(pg_id):
     processors = []
     controller_services = []
 
-    flow_dto = nipyapi.nifi.FlowApi().get_flow(pg_id)
+    flow_dto = nipyapi.canvas.get_flow(pg_id)
     pg_flow = flow_dto.process_group_flow.flow
 
     for p in (pg_flow.processors or []):
@@ -53,7 +51,7 @@ def _collect_components(pg_id):
             entry["validation_errors"] = p.component.validation_errors
         processors.append(entry)
 
-    for cs_entity in (nipyapi.nifi.FlowApi().get_controller_services_from_group(pg_id).controller_services or []):
+    for cs_entity in (nipyapi.canvas.list_all_controllers(pg_id, descendants=False, include_ancestors=False) or []):
         entry = {
             "name": cs_entity.component.name,
             "type": cs_entity.component.type.rsplit(".", 1)[-1],
@@ -87,16 +85,8 @@ def deploy(flow_path, runtime_url, pat):
     group_name = flow_def.get("flowContents", {}).get("name", flow_path)
     print("Flow name: %s" % group_name, file=sys.stderr)
 
-    filename = os.path.basename(flow_path)
-    with open(flow_path, "rb") as fh:
-        file_tuple = (filename, fh.read(), "application/json")
-    result = nipyapi.nifi.ProcessGroupsApi().upload_process_group(
-        id=root_pg_id,
-        file=file_tuple,
-        group_name=group_name,
-        position_x="0.0",
-        position_y="0.0",
-        client_id=str(uuid.uuid4()),
+    result = nipyapi.versioning.import_process_group_definition(
+        root_pg_id, file_path=flow_path, identifier_type="id"
     )
 
     pg_id = result.id

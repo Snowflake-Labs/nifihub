@@ -43,11 +43,10 @@ def delete_nars(nar_ids_file, runtime_url, pat):
         print("No NAR IDs to delete.", file=sys.stderr)
         return
 
-    api = nipyapi.nifi.ControllerApi()
     for nar_id in nar_ids:
         print("Deleting NAR %s ..." % nar_id, file=sys.stderr)
         try:
-            api.delete_nar(nar_id, force=True)
+            nipyapi.extensions.delete_nar(nar_id, force=True)
             print("  Deleted.", file=sys.stderr)
         except Exception as exc:
             print("  Failed to delete NAR %s: %s" % (nar_id, exc), file=sys.stderr)
