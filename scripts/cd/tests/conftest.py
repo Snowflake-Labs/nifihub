@@ -117,6 +117,27 @@ def _canvas_bridge(api_methods, nifi_models):
     }
 
 
+def _parameters_bridge(api_methods):
+    """nipyapi.parameters reads served from the per-test fake NiFi state in api_methods."""
+    def call(api_name, method_name, **kwargs):
+        return api_methods[api_name][method_name](**kwargs)
+
+    def list_assets(context_id):
+        return [
+            {"id": e.asset.id, "name": e.asset.name, "digest": getattr(e.asset, "digest", None),
+             "missing_content": e.asset.missing_content}
+            for e in (call("ParameterContextsApi", "get_assets1", context_id=context_id).assets or [])
+        ]
+
+    return {
+        "list_all_parameter_providers": lambda: call("FlowApi", "get_parameter_providers").parameter_providers,
+        "list_all_parameter_contexts": lambda: call("FlowApi", "get_parameter_contexts").parameter_contexts,
+        "get_parameter_context": lambda identifier, identifier_type="name", **_kw: call(
+            "ParameterContextsApi", "get_parameter_context", id=identifier),
+        "list_assets": list_assets,
+    }
+
+
 def _build_fake_nipyapi_module():
     allowed_api_methods = {
         "FlowApi": {
@@ -213,6 +234,7 @@ def _build_fake_nipyapi_module():
         schedule_process_group=lambda *args, **kwargs: None,
         **_canvas_bridge(api_methods, nifi_models=lambda: module.nifi),
     )
+    module.parameters = types.SimpleNamespace(**_parameters_bridge(api_methods))
     module.layout = types.SimpleNamespace(suggest_pg_position=lambda parent_id: (0.0, 0.0))
     module.versioning = types.SimpleNamespace(
         revert_flow_ver=lambda *args, **kwargs: None,
