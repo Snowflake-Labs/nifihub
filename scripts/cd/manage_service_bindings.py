@@ -117,44 +117,15 @@ def _descriptor_dynamic(descriptor):
     return bool(_get(descriptor, "dynamic", default=False))
 
 
-def _build_model(name, **kwargs):
-    model = getattr(nipyapi.nifi, name)
-    return model(**kwargs)
-
-
-def _build_run_status_entity(entity, state, preferred_names):
-    for name in preferred_names:
-        model = getattr(nipyapi.nifi, name, None)
-        if model is not None:
-            return model(revision=_get(entity, "revision"), state=state)
-    raise AttributeError(f"No supported run-status entity found for {preferred_names}")
-
-
-def _select_api_method(api, candidate_names, api_name):
-    for candidate_name in candidate_names:
-        method = getattr(api, candidate_name, None)
-        if callable(method):
-            return method, candidate_name
-    names = ", ".join(candidate_names)
-    raise AttributeError(f"{api_name} does not provide a supported method ({names})")
-
-
 def _controller_service_target_summary(candidate):
     return f"{candidate['kind']} '{candidate['name']}' in {candidate['process_group_path']}"
 
 
 def _quiesce_flow(pg_id, flow_name):
+    """Stop the flow; nipyapi waits for its processor threads to halt, or raises naming them."""
     print(f"[bindings] Quiescing flow '{flow_name}' before applying service binding drift")
     nipyapi.canvas.schedule_process_group(pg_id, False)
-    deadline = time.time() + 30
-    while True:
-        pg = nipyapi.nifi.ProcessGroupsApi().get_process_group(id=pg_id)
-        running_count = int(_get(pg, "running_count", "runningCount", default=0) or 0)
-        if running_count == 0:
-            return pg
-        if time.time() >= deadline:
-            raise RuntimeError(f"Flow '{flow_name}' did not quiesce within 30s")
-        time.sleep(1)
+    return nipyapi.canvas.get_process_group(pg_id, "id")
 
 
 def _property_value_repr(value):
@@ -208,7 +179,6 @@ def _flow_is_running(pg):
 
 
 def _build_process_group_path_resolver(flow_pg_id, flow_name):
-    api = nipyapi.nifi.ProcessGroupsApi()
     cache = {flow_pg_id: flow_name}
 
     def resolve(group_id):
@@ -216,7 +186,7 @@ def _build_process_group_path_resolver(flow_pg_id, flow_name):
             return flow_name
         if group_id in cache:
             return cache[group_id]
-        pg = api.get_process_group(id=group_id)
+        pg = nipyapi.canvas.get_process_group(group_id, "id")
         parent_group_id = _get(_component(pg), "parent_group_id", "parentGroupId")
         name = _get(_component(pg), "name", default=group_id)
         if parent_group_id == flow_pg_id:
@@ -230,26 +200,22 @@ def _build_process_group_path_resolver(flow_pg_id, flow_name):
 
 
 def discover_service_binding_targets(flow_pg_id, flow_name):
-    processors_api = nipyapi.nifi.ProcessGroupsApi()
-    flow_api = nipyapi.nifi.FlowApi()
     resolve_path = _build_process_group_path_resolver(flow_pg_id, flow_name)
 
-    processors = processors_api.get_processors(id=flow_pg_id, include_descendant_groups=True)
-    controller_services = flow_api.get_controller_services_from_group(
-        id=flow_pg_id,
-        include_ancestor_groups=False,
-        include_descendant_groups=True,
-    )
+    processors = nipyapi.canvas.list_all_processors(flow_pg_id) or []
+    controller_services = nipyapi.canvas.list_all_controllers(
+        flow_pg_id, descendants=True, include_ancestors=False
+    ) or []
 
     candidates = []
-    for processor in _get(processors, "processors", default=[]) or []:
+    for processor in processors:
         candidates.append({
             "id": _entity_id(processor),
             "name": _component_name(processor),
             "kind": "processor",
             "process_group_path": resolve_path(_component_parent_group_id(processor)),
         })
-    for controller_service in _get(controller_services, "controller_services", default=[]) or []:
+    for controller_service in controller_services:
         candidates.append({
             "id": _entity_id(controller_service),
             "name": _component_name(controller_service),
@@ -329,8 +295,8 @@ def build_root_pg_service_uuid_to_name_map(live_services):
 
 def _fetch_target_entity(candidate):
     if candidate["kind"] == "processor":
-        return nipyapi.nifi.ProcessorsApi().get_processor(id=candidate["id"])
-    return nipyapi.nifi.ControllerServicesApi().get_controller_service(id=candidate["id"])
+        return nipyapi.canvas.get_processor(candidate["id"], "id")
+    return nipyapi.canvas.get_controller(candidate["id"], "id")
 
 
 def _properties_for_candidate(entity, candidate):
@@ -421,41 +387,13 @@ def _capture_binding_restore_context(plan):
 def _stop_processor_if_needed(candidate, entity):
     if not _is_processor_running(entity):
         return entity
-    body = _build_run_status_entity(entity, "STOPPED", ["ProcessorRunStatusEntity"])
-    method, _ = _select_api_method(nipyapi.nifi.ProcessorsApi(), ["update_run_status5", "update_run_status4"], "ProcessorsApi")
-    method(id=candidate["id"], body=body)
-    deadline = time.time() + 30
-    while True:
-        entity = _fetch_target_entity(candidate)
-        if not _is_processor_running(entity):
-            return entity
-        if time.time() >= deadline:
-            raise RuntimeError(f"{_controller_service_target_summary(candidate)} did not stop within 30s")
-        time.sleep(1)
+    return _set_target_operational_state(candidate, "STOPPED")
 
 
 def _disable_controller_service_if_needed(candidate, entity):
     if not _is_controller_service_enabled(entity):
         return entity
-    body = _build_model(
-        "ControllerServiceRunStatusEntity",
-        revision=_get(entity, "revision"),
-        state="DISABLED",
-    )
-    method, _ = _select_api_method(
-        nipyapi.nifi.ControllerServicesApi(),
-        ["update_run_status2", "update_run_status1"],
-        "ControllerServicesApi",
-    )
-    method(id=candidate["id"], body=body)
-    deadline = time.time() + 30
-    while True:
-        entity = _fetch_target_entity(candidate)
-        if not _is_controller_service_enabled(entity):
-            return entity
-        if time.time() >= deadline:
-            raise RuntimeError(f"{_controller_service_target_summary(candidate)} did not disable within 30s")
-        time.sleep(1)
+    return _set_target_operational_state(candidate, "DISABLED")
 
 
 def _prepare_target_for_update(candidate, entity):
@@ -465,31 +403,13 @@ def _prepare_target_for_update(candidate, entity):
 
 
 def _update_target_properties(candidate, entity, properties):
-    revision = _get(entity, "revision")
     if candidate["kind"] == "processor":
-        body = _build_model(
-            "ProcessorEntity",
-            id=candidate["id"],
-            revision=revision,
-            component=_build_model(
-                "ProcessorDTO",
-                id=candidate["id"],
-                config=_build_model("ProcessorConfigDTO", properties=properties),
-            ),
+        return nipyapi.canvas.update_processor(
+            entity, update=nipyapi.nifi.ProcessorConfigDTO(properties=properties)
         )
-        return nipyapi.nifi.ProcessorsApi().update_processor(id=candidate["id"], body=body)
-
-    body = _build_model(
-        "ControllerServiceEntity",
-        id=candidate["id"],
-        revision=revision,
-        component=_build_model(
-            "ControllerServiceDTO",
-            id=candidate["id"],
-            properties=properties,
-        ),
+    return nipyapi.canvas.update_controller(
+        entity, nipyapi.nifi.ControllerServiceDTO(properties=properties)
     )
-    return nipyapi.nifi.ControllerServicesApi().update_controller_service(id=candidate["id"], body=body)
 
 
 def _verify_probe_results(candidate, entity, probe_properties):
@@ -527,45 +447,21 @@ def _verify_applied_properties(candidate, entity, binding_spec, resolved_propert
 
 
 def _set_target_operational_state(candidate, state):
+    """Move the target to state; nipyapi waits for it and raises if it does not get there."""
     state = str(state or "").upper()
-    if candidate["kind"] == "processor":
-        current = _fetch_target_entity(candidate)
-        if _target_operational_state(candidate, current) == state:
-            return current
-        body = _build_run_status_entity(current, state, ["ProcessorRunStatusEntity"])
-        method, _ = _select_api_method(nipyapi.nifi.ProcessorsApi(), ["update_run_status5", "update_run_status4"], "ProcessorsApi")
-        method(id=candidate["id"], body=body)
-        deadline = time.time() + 30
-        while True:
-            current = _fetch_target_entity(candidate)
-            if _target_operational_state(candidate, current) == state:
-                return current
-            if time.time() >= deadline:
-                raise RuntimeError(f"{_controller_service_target_summary(candidate)} did not reach state {state} within 30s")
-            time.sleep(1)
-
     current = _fetch_target_entity(candidate)
     if _target_operational_state(candidate, current) == state:
         return current
-    body = _build_model(
-        "ControllerServiceRunStatusEntity",
-        revision=_get(current, "revision"),
-        state=state,
-    )
-    method, _ = _select_api_method(
-        nipyapi.nifi.ControllerServicesApi(),
-        ["update_run_status2", "update_run_status1"],
-        "ControllerServicesApi",
-    )
-    method(id=candidate["id"], body=body)
-    deadline = time.time() + 30
-    while True:
-        current = _fetch_target_entity(candidate)
-        if _target_operational_state(candidate, current) == state:
-            return current
-        if time.time() >= deadline:
-            raise RuntimeError(f"{_controller_service_target_summary(candidate)} did not reach state {state} within 30s")
-        time.sleep(1)
+    try:
+        if candidate["kind"] == "processor":
+            nipyapi.canvas.schedule_processor(current, state, refresh=True)
+        else:
+            nipyapi.canvas.schedule_controller(current, state, refresh=True)
+    except Exception as exc:
+        raise RuntimeError(
+            f"{_controller_service_target_summary(candidate)} did not reach state {state}: {format_safe_exception(exc)}"
+        ) from None
+    return _fetch_target_entity(candidate)
 
 
 def _rollback_binding_entry(candidate, original_values, original_target_state=None):

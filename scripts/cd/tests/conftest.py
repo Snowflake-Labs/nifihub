@@ -60,6 +60,63 @@ class _ParameterGroupConfigurationEntity:
         self._parameter_sensitivities = value
 
 
+def _canvas_bridge(api_methods, nifi_models):
+    """nipyapi.canvas functions served from the per-test fake NiFi state in api_methods.
+
+    Tests describe NiFi with fake generated-API methods; these give the scripts the
+    nipyapi functions they call, reading that state at call time.
+    """
+    def call(api_name, method_name, **kwargs):
+        return api_methods[api_name][method_name](**kwargs)
+
+    def first(api_name, *method_names):
+        for name in method_names:
+            if name in api_methods[api_name]:
+                return name
+        raise AssertionError(f"Test did not install any of {api_name}.{method_names}")
+
+    def schedule(entity, state, api_name, method_names, entity_name):
+        models = nifi_models()
+        method = first(api_name, *method_names)
+        call(api_name, method, id=entity.id, body=getattr(models, entity_name)(revision=entity.revision, state=state))
+        return True
+
+    def update_processor(processor, update=None, **_kwargs):
+        models = nifi_models()
+        body = models.ProcessorEntity(
+            id=processor.id, revision=processor.revision,
+            component=models.ProcessorDTO(id=processor.id, config=update),
+        )
+        return call("ProcessorsApi", "update_processor", id=processor.id, body=body)
+
+    def update_controller(controller, update, **_kwargs):
+        models = nifi_models()
+        update.id = controller.id
+        body = models.ControllerServiceEntity(id=controller.id, revision=controller.revision, component=update)
+        return call("ControllerServicesApi", "update_controller_service", id=controller.id, body=body)
+
+    return {
+        "get_process_group": lambda identifier, identifier_type="name", **_kw: call(
+            "ProcessGroupsApi", "get_process_group", id=identifier),
+        "get_processor": lambda identifier, identifier_type="name", **_kw: call(
+            "ProcessorsApi", "get_processor", id=identifier),
+        "get_controller": lambda identifier, identifier_type="name", **_kw: call(
+            "ControllerServicesApi", "get_controller_service", id=identifier),
+        "list_all_processors": lambda pg_id="root": call(
+            "ProcessGroupsApi", "get_processors", id=pg_id, include_descendant_groups=True).processors,
+        "list_all_controllers": lambda pg_id="root", descendants=True, include_ancestors=True, **_kw: call(
+            "FlowApi", "get_controller_services_from_group", id=pg_id,
+            include_ancestor_groups=include_ancestors, include_descendant_groups=descendants).controller_services,
+        "schedule_processor": lambda processor, scheduled, **_kw: schedule(
+            processor, scheduled, "ProcessorsApi", ("update_run_status5", "update_run_status4"), "ProcessorRunStatusEntity"),
+        "schedule_controller": lambda controller, scheduled, **_kw: schedule(
+            controller, scheduled, "ControllerServicesApi", ("update_run_status2", "update_run_status1"),
+            "ControllerServiceRunStatusEntity"),
+        "update_processor": update_processor,
+        "update_controller": update_controller,
+    }
+
+
 def _build_fake_nipyapi_module():
     allowed_api_methods = {
         "FlowApi": {
@@ -154,6 +211,7 @@ def _build_fake_nipyapi_module():
     module.canvas = types.SimpleNamespace(
         get_root_pg_id=lambda: "root",
         schedule_process_group=lambda *args, **kwargs: None,
+        **_canvas_bridge(api_methods, nifi_models=lambda: module.nifi),
     )
     module.layout = types.SimpleNamespace(suggest_pg_position=lambda parent_id: (0.0, 0.0))
     module.versioning = types.SimpleNamespace(
