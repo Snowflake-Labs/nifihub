@@ -148,6 +148,9 @@ def _build_fake_nipyapi_module():
         service_login=lambda **kwargs: None,
         set_service_auth_token=lambda **kwargs: None,
     )
+    module.utils = types.SimpleNamespace(
+        set_endpoint=lambda url, **kwargs: setattr(module.config.nifi_config, "host", url),
+    )
     module.canvas = types.SimpleNamespace(
         get_root_pg_id=lambda: "root",
         schedule_process_group=lambda *args, **kwargs: None,

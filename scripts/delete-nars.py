@@ -33,7 +33,7 @@ def delete_nars(nar_ids_file, runtime_url, pat):
     """Delete NARs listed in the given file."""
     base = re.sub(r"/nifi/?$", "", runtime_url.rstrip("/"))
     api_base = base + "/nifi-api"
-    nipyapi.config.nifi_config.host = api_base
+    nipyapi.utils.set_endpoint(api_base)
     nipyapi.security.set_service_auth_token(service="nifi", token=pat)
 
     with open(nar_ids_file, "r") as f:

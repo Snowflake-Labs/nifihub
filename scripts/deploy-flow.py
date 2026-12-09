@@ -76,7 +76,7 @@ def deploy(flow_path, runtime_url, pat):
     """Upload a flow definition to the Snowflake runtime and return deployment summary."""
     base = re.sub(r"/nifi-api/?$", "", re.sub(r"/nifi/?$", "", runtime_url.rstrip("/")))
     api_base = base + "/nifi-api"
-    nipyapi.config.nifi_config.host = api_base
+    nipyapi.utils.set_endpoint(api_base)
     nipyapi.security.set_service_auth_token(service="nifi", token=pat)
 
     root_pg_id = nipyapi.canvas.get_root_pg_id()

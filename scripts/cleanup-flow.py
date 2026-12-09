@@ -32,7 +32,7 @@ def cleanup(pg_id, runtime_url, pat):
     """Remove a deployed process group from the runtime."""
     base = re.sub(r"/nifi/?$", "", runtime_url.rstrip("/"))
     api_base = base + "/nifi-api"
-    nipyapi.config.nifi_config.host = api_base
+    nipyapi.utils.set_endpoint(api_base)
     nipyapi.security.set_service_auth_token(service="nifi", token=pat)
 
     print("Stopping process group %s ..." % pg_id, file=sys.stderr)

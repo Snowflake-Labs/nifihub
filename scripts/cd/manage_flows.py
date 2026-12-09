@@ -382,19 +382,17 @@ def configure_nifi(runtime_url, pat=None, nifi_auth=None):
         api_url = api_url[:-5]
     if not api_url.endswith("/nifi-api"):
         api_url += "/nifi-api"
-    nipyapi.config.nifi_config.host = api_url
-    nipyapi.config.nifi_config.api_client = None
+    nipyapi.utils.set_endpoint(api_url)
 
     if nifi_auth and nifi_auth.get("type") == "username_password":
-        verify_ssl = nifi_auth.get("verify_ssl", True)
-        nipyapi.config.nifi_config.verify_ssl = verify_ssl
+        nipyapi.config.nifi_config.verify_ssl = nifi_auth.get("verify_ssl", True)
         nipyapi.security.service_login(
             service="nifi",
             username=nifi_auth["username"],
             password=nifi_auth["password"],
         )
     elif pat:
-        nipyapi.config.nifi_config.api_key["bearerAuth"] = f"Bearer {pat}"
+        nipyapi.security.set_service_auth_token(token=pat, service="nifi")
 
 
 def find_registry_client(name):
