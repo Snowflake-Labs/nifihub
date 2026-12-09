@@ -396,12 +396,11 @@ def configure_nifi(runtime_url, pat=None, nifi_auth=None):
 
 
 def find_registry_client(name):
-    api = nipyapi.nifi.ControllerApi()
-    result = api.get_flow_registry_clients()
-    for rc in (result.registries or []):
-        if rc.component.name == name:
-            return rc
-    return None
+    """Return the registry client with this exact name, or None; several raise."""
+    rc = nipyapi.versioning.get_registry_client(name, identifier_type="name", greedy=False)
+    if isinstance(rc, list):
+        raise RuntimeError(f"Several Flow Registry Clients are named '{name}'")
+    return rc
 
 
 def get_root_pg_id():
