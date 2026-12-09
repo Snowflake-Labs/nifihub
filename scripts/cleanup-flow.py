@@ -35,17 +35,8 @@ def cleanup(pg_id, runtime_url, pat):
     nipyapi.utils.set_endpoint(api_base)
     nipyapi.security.set_service_auth_token(service="nifi", token=pat)
 
-    print("Stopping process group %s ..." % pg_id, file=sys.stderr)
-    nipyapi.canvas.schedule_process_group(pg_id, False)
-
-    print("Disabling controller services ...", file=sys.stderr)
-    nipyapi.canvas.schedule_all_controllers(pg_id, False)
-
-    print("Purging queues ...", file=sys.stderr)
-    nipyapi.canvas.purge_process_group(pg_id)
-
-    print("Deleting process group ...", file=sys.stderr)
-    nipyapi.canvas.delete_process_group(pg_id, force=True)
+    print("Deleting process group %s (stop, disable, empty queues, delete) ..." % pg_id, file=sys.stderr)
+    nipyapi.canvas.delete_process_group(pg_id, force=True, identifier_type="id")
 
     print("Cleanup complete for %s" % pg_id, file=sys.stderr)
 
