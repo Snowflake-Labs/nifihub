@@ -24,7 +24,6 @@ from manage_controller_services import list_controller_services, list_root_pg_co
 from manage_service_bindings import build_root_pg_service_uuid_to_name_map, describe_flow_service_bindings
 from setup_registry_client import list_registry_clients
 from safe_exceptions import format_safe_exception
-import manage_parameter_providers  # noqa: F401 — triggers monkey patch
 
 
 def list_parameter_providers():

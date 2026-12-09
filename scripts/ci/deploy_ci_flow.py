@@ -46,7 +46,6 @@ from manage_flows import configure_nifi, find_flow_pg_by_name, start_flow, get_r
 from manage_parameters import reconcile_flow_parameters, add_inherited_parameter_contexts, resolve_value, apply_parameter_overrides
 from manage_assets import reconcile_flow_assets
 from manage_parameter_providers import reconcile_parameter_providers, fetch_auto_provisioned_provider
-import manage_parameter_providers  # noqa: F401 — triggers monkey patch
 
 
 def resolve_nar_url(url):
