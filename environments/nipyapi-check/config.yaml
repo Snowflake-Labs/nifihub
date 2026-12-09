@@ -1,0 +1,94 @@
+# yaml-language-server: $schema=../schema.json
+# Test environment for checking NiFi Hub's CD scripts against a nipyapi
+# candidate. Fork-only: not for upstream. Uses no external systems; the
+# Postgres flow is deployed stopped, so nothing connects.
+account:
+  name: nipyapi-check
+  github_environment: example
+
+deployments:
+  - name: MY_DEPLOYMENT
+    deployment_type: SNOWFLAKE
+    display_name: "My NiFi Hub Deployment"
+    comment: "Example deployment for NiFi Hub"
+    runtimes:
+      - name: NIPYAPI_CHECK
+        database: OPENFLOW
+        schema: OPENFLOW
+        node_type: SMALL
+        min_nodes: 1
+        max_nodes: 1
+        suspend: false
+        execute_as_role: OPENFLOW_RUNTIME_ROLE
+        display_name: "nipyapi check runtime"
+        comment: "Temporary runtime for checking the CD scripts"
+        sensitive_param_pattern: ".*PASSWORD.*|.*SECRET.*|.*_PWD|.*TOKEN|.*_KEY"
+        network_rules:
+          - name: GITHUB_API
+            type: HOST_PORT
+            mode: EGRESS
+            values:
+              - "api.github.com:443"
+        flow_registries:
+          - name: nifihub
+            type: org.apache.nifi.github.GitHubFlowRegistryClient
+            properties:
+              Repository Owner: Chaffelson
+              Repository Name: nifihub
+              Authentication Type: PERSONAL_ACCESS_TOKEN
+              Personal Access Token: ${{ secrets.NIFIHUB_REGISTRY_PAT }}
+              Default Branch: check/baseline
+              Repository Path: flows
+        parameter_providers:
+          - name: SnowflakeSecrets
+            type: com.snowflake.openflow.runtime.parameter.snowflake.SnowflakeParameterProvider
+            sensitive_param_pattern: ".*"
+            properties:
+              Snowflake Connection Service: SnowflakeConnection
+        controller_services:
+          - name: SnowflakeConnection
+            type: com.snowflake.openflow.runtime.services.snowflake.SnowflakeConnectionService
+            properties:
+              Authentication Strategy: SNOWFLAKE_MANAGED
+        root_pg_controller_services:
+          - name: SharedDBCPConnectionPool
+            type: org.apache.nifi.dbcp.DBCPConnectionPool
+            properties:
+              Database Connection URL: "jdbc:postgresql://postgres.example.com:5432/mydb"
+              Database Driver Class Name: org.postgresql.Driver
+              Database Driver Locations: "#{Database Driver}"
+              Database User: my_user
+              Validation Query Timeout: "#{Shared Query Timeout}"
+        root_parameter_context:
+          parameters:
+            Shared Query Timeout: "30 secs"
+          assets:
+            - name: "postgresql-42.7.10.jar"
+              url: "https://jdbc.postgresql.org/download/postgresql-42.7.10.jar"
+              parameter: "Database Driver"
+        flows:
+          - name: "Hello World 1"
+            registry: nifihub
+            bucket: examples
+            flow: hello-world
+            version: latest
+            start: false
+          - name: "CDC Postgres Demo - Data Generator"
+            registry: nifihub
+            bucket: data-generator
+            flow: postgres-cdc-demo
+            version: latest
+            start: false
+            service_bindings:
+              - target: ExecuteSQLStatement
+                properties:
+                  Connection Pooling Service: SharedDBCPConnectionPool
+            assets:
+              - name: "postgresql-42.7.10.jar"
+                url: "https://jdbc.postgresql.org/download/postgresql-42.7.10.jar"
+                parameter: "Database Driver"
+            parameters:
+              Database Connection URL: "jdbc:postgresql://postgres.example.com:5432/mydb"
+              Database Name: "mydb"
+              Database User: "my_user"
+              Schema Name: "my_schema"
