@@ -58,7 +58,7 @@ deployments:
               Database Driver Class Name: org.postgresql.Driver
               Database Driver Locations: "#{Database Driver}"
               Database User: my_user
-              Validation Query Timeout: "#{Shared Query Timeout}"
+              Max Wait Time: "#{Shared Query Timeout}"
         root_parameter_context:
           parameters:
             Shared Query Timeout: "30 secs"

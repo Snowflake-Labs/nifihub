@@ -144,7 +144,7 @@ root_pg_controller_services:
       Database Driver Class Name: org.postgresql.Driver
       Database Driver Locations: "#{Database Driver}"
       Password: "#{POSTGRES_PWD}"
-      Validation Query Timeout: "#{Shared Query Timeout}"
+      Max Wait Time: "#{Shared Query Timeout}"
 ```
 
 | Field | Required | Description |
