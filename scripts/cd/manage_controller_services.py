@@ -58,6 +58,8 @@ def _ensure(svc_spec, ensure_fn, label):
         svc_spec["type"],
         properties=svc_spec.get("properties") or None,
         bundle=svc_spec.get("bundle"),
+        # a property the type does not define is set as a dynamic property
+        allow_dynamic=True,
     )
     print(f"[{label}] '{name}' {cs.component.state} (id={cs.id}, revision={cs.revision.version})")
     return cs

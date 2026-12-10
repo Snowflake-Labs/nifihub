@@ -220,6 +220,7 @@ def test_root_pg_controller_service_resolves_secret_before_ensure(fake_nipyapi, 
 
     def ensure_controller(parent_pg, name, controller_type, properties=None, **kwargs):
         captured["properties"] = properties
+        captured["allow_dynamic"] = kwargs.get("allow_dynamic")
         return _controller_service(name, state="ENABLED", entity_id="root-cs-id")
 
     fake_nipyapi.canvas.ensure_controller = ensure_controller
@@ -236,6 +237,7 @@ def test_root_pg_controller_service_resolves_secret_before_ensure(fake_nipyapi, 
     )
 
     assert captured["properties"] == {"Password": "resolved-password"}
+    assert captured["allow_dynamic"] is True
 
 
 def test_controller_service_resolves_variable_before_ensure(fake_nipyapi, import_cd_module, monkeypatch):
@@ -243,6 +245,7 @@ def test_controller_service_resolves_variable_before_ensure(fake_nipyapi, import
 
     def ensure_management_controller(name, controller_type, properties=None, **kwargs):
         captured["properties"] = properties
+        captured["allow_dynamic"] = kwargs.get("allow_dynamic")
         return _controller_service(name, state="ENABLED")
 
     fake_nipyapi.canvas.ensure_management_controller = ensure_management_controller
@@ -258,3 +261,4 @@ def test_controller_service_resolves_variable_before_ensure(fake_nipyapi, import
     )
 
     assert captured["properties"] == {"Endpoint": "https://service.example.invalid"}
+    assert captured["allow_dynamic"] is True

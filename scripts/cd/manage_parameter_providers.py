@@ -74,7 +74,10 @@ def reconcile_parameter_provider(pp_spec):
     cs_map = _build_cs_map()
     properties = {k: cs_map.get(v, v) for k, v in pp_spec.get("properties", {}).items()}
 
-    pp = nipyapi.parameters.ensure_parameter_provider(name, pp_spec["type"], properties=properties or None)
+    # a property the provider type does not define is set as a dynamic property
+    pp = nipyapi.parameters.ensure_parameter_provider(
+        name, pp_spec["type"], properties=properties or None, allow_dynamic=True
+    )
     print(f"[pp] '{name}' ensured (id={pp.id}, revision={pp.revision.version})")
     return _fetch_and_apply(pp, sensitive_pattern)
 
