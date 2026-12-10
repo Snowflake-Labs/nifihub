@@ -190,7 +190,7 @@ def start_flow(pg_id, pg_name=""):
     """
     label = pg_name or pg_id
     print(f"[flow] Enabling controller services in '{label}'...")
-    nipyapi.canvas.schedule_all_controllers(pg_id, True, strict=True)
+    nipyapi.canvas.schedule_all_controllers(pg_id, True, strict=True, include_ancestors=False)
     print(f"[flow] Starting processors in '{label}'...")
     nipyapi.canvas.schedule_process_group(pg_id, True)
     print(f"[flow] '{label}' started")
@@ -202,7 +202,7 @@ def stop_flow(pg_id, pg_name=""):
     print(f"[flow] Stopping processors in '{label}'...")
     nipyapi.canvas.schedule_process_group(pg_id, False)
     print(f"[flow] Disabling controller services in '{label}'...")
-    nipyapi.canvas.schedule_all_controllers(pg_id, False)
+    nipyapi.canvas.schedule_all_controllers(pg_id, False, include_ancestors=False)
     print(f"[flow] '{label}' stopped")
 
 
