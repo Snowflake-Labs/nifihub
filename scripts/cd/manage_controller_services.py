@@ -29,13 +29,10 @@ def list_controller_services():
 
 def find_controller_service_by_name(name):
     """Return the controller-level service with this exact name, or None."""
-    return _single(nipyapi.canvas.get_management_controller(name, greedy=False), name)
-
-
-def _single(found, name):
+    found = nipyapi.canvas.get_management_controller(name, greedy=False)
     if isinstance(found, list):
         raise RuntimeError(f"Several controller services are named '{name}'")
-    return found or None
+    return found
 
 
 def _resolve_service_specs(services):
@@ -51,17 +48,20 @@ def _resolve_service_specs(services):
     return resolved
 
 
-def _ensure(svc_spec, ensure_fn, label):
-    name = svc_spec["name"]
-    cs = ensure_fn(
-        name,
-        svc_spec["type"],
-        properties=svc_spec.get("properties") or None,
-        bundle=svc_spec.get("bundle"),
+def _ensure(svc_spec, label, parent_pg=None):
+    """Ensure a service in parent_pg, or at controller level when parent_pg is None."""
+    args = (svc_spec["name"], svc_spec["type"])
+    options = {
+        "properties": svc_spec.get("properties") or None,
+        "bundle": svc_spec.get("bundle"),
         # a property the type does not define is set as a dynamic property
-        allow_dynamic=True,
-    )
-    print(f"[{label}] '{name}' {cs.component.state} (id={cs.id}, revision={cs.revision.version})")
+        "allow_dynamic": True,
+    }
+    if parent_pg is None:
+        cs = nipyapi.canvas.ensure_management_controller(*args, **options)
+    else:
+        cs = nipyapi.canvas.ensure_controller(parent_pg, *args, **options)
+    print(f"[{label}] '{cs.component.name}' {cs.component.state} (id={cs.id}, revision={cs.revision.version})")
     return cs
 
 
@@ -70,7 +70,7 @@ def reconcile_controller_services(services, runtime_url, nifi_pat, nifi_auth=Non
     services = _resolve_service_specs(services)
     configure_nifi(runtime_url, pat=nifi_pat, nifi_auth=nifi_auth)
     for svc_spec in services:
-        _ensure(svc_spec, nipyapi.canvas.ensure_management_controller, "cs")
+        _ensure(svc_spec, "cs")
 
 
 def delete_controller_services(services, runtime_url, nifi_pat, nifi_auth=None):
@@ -90,10 +90,6 @@ def delete_controller_services(services, runtime_url, nifi_pat, nifi_auth=None):
 # Root process group-scoped controller services
 # ---------------------------------------------------------------------------
 
-def _root_pg():
-    return nipyapi.canvas.get_process_group(nipyapi.canvas.get_root_pg_id(), "id")
-
-
 def list_root_pg_controller_services():
     """List controller services created inside the root process group."""
     return nipyapi.canvas.list_all_controllers(
@@ -104,20 +100,18 @@ def list_root_pg_controller_services():
 def find_root_pg_controller_service_by_name(name):
     """Return the root process group service with this exact name, or None."""
     matches = [cs for cs in list_root_pg_controller_services() if cs.component.name == name]
-    return _single(matches if len(matches) > 1 else (matches[0] if matches else None), name)
+    if len(matches) > 1:
+        raise RuntimeError(f"Several controller services are named '{name}'")
+    return matches[0] if matches else None
 
 
 def reconcile_root_pg_controller_services(services, runtime_url, nifi_pat, nifi_auth=None):
     """Create missing root process group services, write changed properties, and enable them."""
     services = _resolve_service_specs(services)
     configure_nifi(runtime_url, pat=nifi_pat, nifi_auth=nifi_auth)
-    root = _root_pg()
+    root = nipyapi.canvas.get_process_group(nipyapi.canvas.get_root_pg_id(), "id")
     for svc_spec in services:
-        _ensure(
-            svc_spec,
-            lambda name, *args, **kwargs: nipyapi.canvas.ensure_controller(root, name, *args, **kwargs),
-            "root-pg-cs",
-        )
+        _ensure(svc_spec, "root-pg-cs", parent_pg=root)
 
 
 def delete_root_pg_controller_services(services, runtime_url, nifi_pat, nifi_auth=None):
