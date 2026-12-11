@@ -336,18 +336,10 @@ def deployed_pg_id():
 
 @pytest.fixture(scope="module")
 def running_flow(nifi_runtime, deployed_pg_id):
-    status = nifi_runtime.nifi.FlowApi().get_process_group_status(deployed_pg_id)
-    snapshot = status.process_group_status.aggregate_snapshot
+    snapshot = nifi_runtime.canvas.get_process_group(deployed_pg_id, "id").status.aggregate_snapshot
     if snapshot.active_thread_count > 0:
         return deployed_pg_id
-    api = nifi_runtime.nifi.FlowApi()
-    api.activate_controller_services(
-        id=deployed_pg_id,
-        body=nifi_runtime.nifi.ActivateControllerServicesEntity(
-            id=deployed_pg_id, state="ENABLED"
-        )
-    )
-    time.sleep(5)
+    nifi_runtime.canvas.schedule_all_controllers(deployed_pg_id, True, include_ancestors=False)
     nifi_runtime.canvas.schedule_process_group(deployed_pg_id, True)
     time.sleep(60)
     return deployed_pg_id
@@ -355,39 +347,27 @@ def running_flow(nifi_runtime, deployed_pg_id):
 
 class TestRuntimeExecution:
     def test_flow_is_running(self, nifi_runtime, running_flow):
-        status = nifi_runtime.nifi.FlowApi().get_process_group_status(running_flow)
-        snapshot = status.process_group_status.aggregate_snapshot
+        snapshot = nifi_runtime.canvas.get_process_group(running_flow, "id").status.aggregate_snapshot
         assert snapshot.active_thread_count >= 0
 
     def test_no_error_bulletins(self, nifi_runtime, running_flow):
-        board = nifi_runtime.nifi.FlowApi().get_bulletin_board(group_id=running_flow)
-        bulletins = board.bulletin_board.bulletins or []
+        bulletins = nifi_runtime.bulletins.get_bulletin_board(pg_id=running_flow)
         error_bulletins = [
             b for b in bulletins
-            if b.bulletin and b.bulletin.level == "ERROR"
-            and "violates foreign key constraint" not in (b.bulletin.message or "")
+            if b.level == "ERROR"
+            and "violates foreign key constraint" not in (b.message or "")
         ]
         assert len(error_bulletins) == 0, (
             f"Flow produced {len(error_bulletins)} error(s): " +
-            "; ".join(
-                f"{b.bulletin.source_name}: {b.bulletin.message}"
-                for b in error_bulletins[:5]
-            )
+            "; ".join(f"{b.source_name}: {b.message}" for b in error_bulletins[:5])
         )
 
     def test_no_warning_bulletins(self, nifi_runtime, running_flow):
-        board = nifi_runtime.nifi.FlowApi().get_bulletin_board(group_id=running_flow)
-        bulletins = board.bulletin_board.bulletins or []
-        warnings = [
-            b for b in bulletins
-            if b.bulletin and b.bulletin.level == "WARNING"
-        ]
+        bulletins = nifi_runtime.bulletins.get_bulletin_board(pg_id=running_flow)
+        warnings = [b for b in bulletins if b.level == "WARNING"]
         assert len(warnings) == 0, (
             f"Flow produced {len(warnings)} warning(s): " +
-            "; ".join(
-                f"{b.bulletin.source_name}: {b.bulletin.message}"
-                for b in warnings[:5]
-            )
+            "; ".join(f"{b.source_name}: {b.message}" for b in warnings[:5])
         )
 
     def test_putdatabaserecord_has_output(self, nifi_runtime, running_flow):

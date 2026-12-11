@@ -131,8 +131,7 @@ def deployed_pg_id(nifi_runtime):
 
 @pytest.fixture(scope="module")
 def running_flow(nifi_runtime, deployed_pg_id):
-    status = nifi_runtime.nifi.FlowApi().get_process_group_status(deployed_pg_id)
-    snapshot = status.process_group_status.aggregate_snapshot
+    snapshot = nifi_runtime.canvas.get_process_group(deployed_pg_id, "id").status.aggregate_snapshot
     if snapshot.active_thread_count > 0:
         return deployed_pg_id
     nifi_runtime.canvas.schedule_process_group(deployed_pg_id, True)
@@ -142,23 +141,15 @@ def running_flow(nifi_runtime, deployed_pg_id):
 
 class TestRuntimeExecution:
     def test_flow_is_running(self, nifi_runtime, running_flow):
-        status = nifi_runtime.nifi.FlowApi().get_process_group_status(running_flow)
-        snapshot = status.process_group_status.aggregate_snapshot
+        snapshot = nifi_runtime.canvas.get_process_group(running_flow, "id").status.aggregate_snapshot
         assert snapshot.active_thread_count >= 0
 
     def test_no_error_bulletins(self, nifi_runtime, running_flow):
-        board = nifi_runtime.nifi.FlowApi().get_bulletin_board(group_id=running_flow)
-        bulletins = board.bulletin_board.bulletins or []
-        error_bulletins = [
-            b for b in bulletins
-            if b.bulletin and b.bulletin.level == "ERROR"
-        ]
+        bulletins = nifi_runtime.bulletins.get_bulletin_board(pg_id=running_flow)
+        error_bulletins = [b for b in bulletins if b.level == "ERROR"]
         assert len(error_bulletins) == 0, (
             f"Flow produced {len(error_bulletins)} error(s): " +
-            "; ".join(
-                f"{b.bulletin.source_name}: {b.bulletin.message}"
-                for b in error_bulletins[:5]
-            )
+            "; ".join(f"{b.source_name}: {b.message}" for b in error_bulletins[:5])
         )
 
     def test_logattribute_receives_data(self, nifi_runtime, running_flow):
