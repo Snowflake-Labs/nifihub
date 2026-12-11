@@ -157,7 +157,6 @@ def deploy(flow_path, config_path, runtime_url, pat):
     nifi_auth_cfg = config.get("nifi_auth")
     nifi_auth = None
     if nifi_auth_cfg and nifi_auth_cfg.get("type") == "username_password":
-        from manage_parameters import resolve_value
         nifi_auth = {
             "type": "username_password",
             "username": resolve_value(nifi_auth_cfg["username"]),
