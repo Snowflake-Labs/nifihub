@@ -391,7 +391,7 @@ class TestRuntimeExecution:
         )
 
     def test_putdatabaserecord_has_output(self, nifi_runtime, running_flow):
-        flow = nifi_runtime.nifi.FlowApi().get_flow(running_flow)
+        flow = nifi_runtime.canvas.get_flow(running_flow)
         processors = flow.process_group_flow.flow.processors or []
         put_procs = [
             p for p in processors
@@ -406,7 +406,7 @@ class TestRuntimeExecution:
             )
 
     def test_no_processors_stopped(self, nifi_runtime, running_flow):
-        flow = nifi_runtime.nifi.FlowApi().get_flow(running_flow)
+        flow = nifi_runtime.canvas.get_flow(running_flow)
         processors = flow.process_group_flow.flow.processors or []
         stopped = [
             p for p in processors
@@ -418,7 +418,7 @@ class TestRuntimeExecution:
         )
 
     def test_no_invalid_processors(self, nifi_runtime, running_flow):
-        flow = nifi_runtime.nifi.FlowApi().get_flow(running_flow)
+        flow = nifi_runtime.canvas.get_flow(running_flow)
         processors = flow.process_group_flow.flow.processors or []
         invalid = [
             p for p in processors
