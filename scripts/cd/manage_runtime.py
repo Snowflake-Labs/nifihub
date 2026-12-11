@@ -178,7 +178,7 @@ def terminate_runtime(name, database, schema, **kwargs):
     runtime_fqn = fqn(database, schema, name)
     print(f"[runtime] Terminating {runtime_fqn}...")
     snow_sql(f"ALTER OPENFLOW RUNTIME {runtime_fqn} TERMINATE", **kwargs)
-    wait_runtime_status(name, database, schema, ["DELETED", "DELETE_FAILED"], **kwargs)
+    wait_runtime_status(name, database, schema, ["TERMINATED"], **kwargs)
 
 
 def drop_runtime(name, database, schema, **kwargs):
