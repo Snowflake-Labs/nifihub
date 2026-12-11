@@ -182,10 +182,12 @@ If NiFi Hub cannot safely inspect a declared root parameter context, its inherit
 | `start` | No | If `true`, enable controller services and start processors after parameters are applied. Defaults to `false`. Required when `service_bindings` is declared. |
 | `provided_parameter_contexts` | No | Regex pattern to filter which parameter contexts from providers are added as inherited. Only contexts with names matching this pattern are added. If not specified, no provider contexts are inherited by this flow. |
 | `dedicated_parameter_context` | No | If `true`, create a dedicated parameter context for this flow instance instead of reusing existing ones. Required when deploying multiple instances of the same flow with different parameters. Defaults to `false`. |
-| `parameters` | No | Key-value parameter values. Keys are parameter names (context membership is resolved automatically). Use `null` to clear a parameter. |
+| `parameters` | No | Key-value parameter values. Keys are parameter names (context membership is resolved automatically). Use `null` to clear a parameter. A name the flow's parameter contexts do not define fails the flow's apply. A parameter may not be declared in both `parameters` and `assets`. |
 | `parameter_overrides` | No | Parameter values set as overrides in the flow's direct parameter context, shadowing inherited values. Use with `dedicated_parameter_context: true` for multi-instance deployments. |
-| `assets` | No | Array of files to download and upload as NiFi Parameter Context Assets. |
+| `assets` | No | Array of files to download and upload as NiFi Parameter Context Assets. Each is uploaded to, and bound in, the context that defines its parameter; an asset already there with the same name is reused. A target parameter the flow's contexts do not define fails the flow's apply. |
 | `service_bindings` | No | Array of bindings that map root-PG controller services onto processor or flow-local controller service properties inside the imported flow. |
+
+A flow's `provided_parameter_contexts`, `assets`, `parameters` and `parameter_overrides` are planned together and applied with one update per parameter context, so referencing components are restarted once. Values already set are not rewritten; sensitive values cannot be read back, so they are always written. If the plan has an error, nothing is written for that flow.
 
 #### Service Bindings
 

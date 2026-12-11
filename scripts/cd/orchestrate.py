@@ -17,6 +17,7 @@
 import argparse
 import json
 import os
+import re
 import sys
 from collections import defaultdict
 
@@ -32,8 +33,7 @@ from manage_runtime import (
 from manage_parameters import resolve_value
 from setup_registry_client import setup as setup_registry, find_registry_client, delete_registry_client
 from manage_flows import reconcile_flows, delete_flows, find_flow_pg_by_name, configure_nifi, nifi_api_url, start_flow, stop_flow
-from manage_parameters import reconcile_flow_parameters, add_inherited_parameter_contexts, apply_parameter_overrides
-from manage_assets import reconcile_flow_assets
+from manage_parameters import reconcile_flow_parameter_state
 from manage_controller_services import (
     reconcile_controller_services, delete_controller_services,
     reconcile_root_pg_controller_services, delete_root_pg_controller_services,
@@ -279,50 +279,26 @@ def _reconcile_flows(rt, runtime_url, provider_context_names=None):
     for registry_name, group in groups.items():
         reconcile_flows(group, registry_name, runtime_url, nifi_pat, nifi_auth=nifi_auth)
 
-    if provider_context_names:
-        import re
+    declares_parameters = [
+        f for f in flows
+        if f.get("provided_parameter_contexts") or f.get("assets") or f.get("parameters") or f.get("parameter_overrides")
+    ]
+    if declares_parameters:
         configure_nifi(runtime_url, pat=nifi_pat, nifi_auth=nifi_auth)
-        for flow_spec in flows:
-            pattern = flow_spec.get("provided_parameter_contexts")
-            if not pattern:
-                continue
+        for flow_spec in declares_parameters:
             pg = find_flow_pg_by_name(flow_spec["name"])
-            if pg:
-                filtered = [n for n in provider_context_names if re.fullmatch(pattern, n)]
-                if filtered:
-                    add_inherited_parameter_contexts(pg.id, filtered, pg_name=flow_spec["name"])
-            else:
-                print(f"[params] PG '{flow_spec['name']}' not found — skipping inheritance")
-
-    flows_with_assets = [f for f in flows if f.get("assets")]
-    if flows_with_assets:
-        configure_nifi(runtime_url, pat=nifi_pat, nifi_auth=nifi_auth)
-        for flow_spec in flows_with_assets:
-            pg = find_flow_pg_by_name(flow_spec["name"])
-            if pg:
-                reconcile_flow_assets(pg.id, flow_spec["assets"], pg_name=flow_spec["name"])
-            else:
-                print(f"[assets] PG '{flow_spec['name']}' not found — skipping assets")
-
-    flows_with_params = [f for f in flows if f.get("parameters")]
-    if flows_with_params:
-        configure_nifi(runtime_url, pat=nifi_pat, nifi_auth=nifi_auth)
-        for flow_spec in flows_with_params:
-            pg = find_flow_pg_by_name(flow_spec["name"])
-            if pg:
-                reconcile_flow_parameters(pg.id, flow_spec["parameters"], pg_name=flow_spec["name"])
-            else:
+            if not pg:
                 print(f"[params] PG '{flow_spec['name']}' not found — skipping parameters")
-
-    flows_with_overrides = [f for f in flows if f.get("parameter_overrides")]
-    if flows_with_overrides:
-        configure_nifi(runtime_url, pat=nifi_pat, nifi_auth=nifi_auth)
-        for flow_spec in flows_with_overrides:
-            pg = find_flow_pg_by_name(flow_spec["name"])
-            if pg:
-                apply_parameter_overrides(pg.id, flow_spec["parameter_overrides"], pg_name=flow_spec["name"])
-            else:
-                print(f"[params] PG '{flow_spec['name']}' not found — skipping overrides")
+                continue
+            pattern = flow_spec.get("provided_parameter_contexts")
+            reconcile_flow_parameter_state(
+                pg.id,
+                flow_spec["name"],
+                parameters=flow_spec.get("parameters"),
+                overrides=flow_spec.get("parameter_overrides"),
+                assets=flow_spec.get("assets"),
+                inherit=[n for n in (provider_context_names or []) if pattern and re.fullmatch(pattern, n)],
+            )
 
     flows_with_bindings = [f for f in flows if f.get("service_bindings")]
     if flows_with_bindings:

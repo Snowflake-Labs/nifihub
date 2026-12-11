@@ -91,21 +91,21 @@ class _Harness:
         self.submit_bodies = []
         self.next_asset_id = 1
         self.events = []
+        self.download = lambda _url: pytest.fail("download should not run")
 
     def install(self, fake_nipyapi):
         fake_nipyapi.canvas.get_process_group = self.get_process_group
+        fake_nipyapi.canvas.get_root_pg_id = lambda: "root"
+        fake_nipyapi.ci = types.SimpleNamespace(upload_asset=self.ci_upload_asset)
         fake_nipyapi.parameters = types.SimpleNamespace(
             get_parameter_context=self.get_parameter_context,
             create_parameter_context=self.create_parameter_context,
             assign_context_to_process_group=self.assign_context_to_process_group,
             update_parameter_context=self.update_parameter_context,
             set_inherited_parameter_contexts=self.set_inherited_parameter_contexts,
-            upsert_parameter_to_context=self.upsert_parameter_to_context,
             get_parameter_ownership_map=self.get_parameter_ownership_map,
-            list_assets=self.list_assets,
-            upload_asset=self.upload_asset,
-            prepare_parameter=_fake_prepare_parameter,
-            prepare_parameter_with_asset=_fake_prepare_parameter_with_asset,
+            plan_parameter_changes=self.plan_parameter_changes,
+            apply_parameter_changes=self.apply_parameter_changes,
         )
 
     def get_process_group(self, identifier, identifier_type="name", **_kwargs):
@@ -147,24 +147,32 @@ class _Harness:
     def update_parameter_context(self, context):
         return self._submit(context.id, context.component)
 
-    def set_inherited_parameter_contexts(self, context, contexts, mode="replace"):
-        assert mode == "append"
+    def set_inherited_parameter_contexts(self, context, names, mode="replace", greedy=True, identifier_type="auto"):
+        assert (mode, greedy, identifier_type) == ("append", False, "name")
+        by_name = {pc.component.name: pc for pc in self.parameter_contexts.values()}
         current = self.parameter_contexts[context.id]
         references = list(current.component.inherited_parameter_contexts or []) + [
-            _parameter_context_ref(ctx.id, ctx.component.name) for ctx in contexts
+            _parameter_context_ref(by_name[name].id, name) for name in names
         ]
         component = types.SimpleNamespace(
             id=context.id, name=current.component.name, parameters=[], inherited_parameter_contexts=references,
         )
         return self._submit(context.id, component)
 
-    def upsert_parameter_to_context(self, context, parameter, greedy=True, identifier_type="auto"):
-        context_id = context if isinstance(context, str) else context.id
-        current = self.parameter_contexts[context_id]
-        component = types.SimpleNamespace(
-            id=context_id, name=current.component.name, parameters=[parameter], inherited_parameter_contexts=None,
-        )
-        return self._submit(context_id, component)
+    def ci_upload_asset(self, context_id, url, filename):
+        # nipyapi.ci.upload_asset without param_name: reuse a same-named asset with content
+        existing = self.assets_by_context[context_id].get(filename)
+        if existing and not existing.missing_content:
+            asset, uploaded = {"id": existing.id, "name": existing.name}, "false"
+        else:
+            asset, uploaded = self.upload_asset(context_id, file_bytes=self.download(url), filename=filename), "true"
+        return {
+            "asset_id": asset["id"],
+            "asset_name": asset["name"],
+            "context_id": context_id,
+            "context_name": self.parameter_contexts[context_id].component.name,
+            "uploaded": uploaded,
+        }
 
     def get_parameter_ownership_map(self, context_id):
         # nipyapi's contract: a name is owned by the first context defining it,
@@ -186,6 +194,7 @@ class _Harness:
                         "description": param.description,
                         "sensitive": param.sensitive,
                         "has_asset": bool(param.referenced_assets),
+                        "asset_id": param.referenced_assets[0].id if param.referenced_assets else None,
                         "current_value": None if param.sensitive else param.value,
                     }
             for inherited in (pc.component.inherited_parameter_contexts or []):
@@ -193,6 +202,65 @@ class _Harness:
 
         walk(context_id)
         return result
+
+    def plan_parameter_changes(self, context_id, values=None, shadow=None, assets=None, shadow_assets=None):
+        # nipyapi's contract: values and assets go to the owning context, shadow and
+        # shadow_assets to the context itself; matching values and bindings are skipped,
+        # sensitive values always written, unknown owner-target names are errors.
+        ownership = self.get_parameter_ownership_map(context_id)
+        own_name = self.parameter_contexts[context_id].component.name
+        plan = {"context_id": context_id, "changes": {}, "entries": [], "warnings": [], "errors": []}
+
+        def target(name, in_self):
+            owner = ownership.get(name)
+            if in_self:
+                return owner, context_id, own_name, owner is not None and owner["context_id"] == context_id
+            if owner is None:
+                plan["errors"].append(f"Parameter '{name}' not found in any context")
+                return None, None, None, None
+            return owner, owner["context_id"], owner["context_name"], True
+
+        def add(name, ctx_id, ctx_name, action, entity=None):
+            plan["entries"].append({"parameter": name, "context": ctx_name, "context_id": ctx_id, "action": action})
+            if entity is not None:
+                plan["changes"].setdefault(ctx_id, []).append(entity)
+
+        for in_self, items in ((False, values or {}), (True, shadow or {})):
+            for name, value in items.items():
+                owner, ctx_id, ctx_name, exists = target(name, in_self)
+                if ctx_id is None:
+                    continue
+                sensitive = bool(owner and owner["sensitive"])
+                if exists and not sensitive and not owner["has_asset"] and owner["current_value"] == value:
+                    add(name, ctx_id, ctx_name, "UNCHANGED")
+                    continue
+                entity = _fake_prepare_parameter(
+                    name, value, description=owner["description"] if owner else None, sensitive=sensitive
+                )
+                add(name, ctx_id, ctx_name, "UPDATE" if exists else "CREATE", entity)
+        for in_self, items in ((False, assets or {}), (True, shadow_assets or {})):
+            for name, asset in items.items():
+                owner, ctx_id, ctx_name, exists = target(name, in_self)
+                if ctx_id is None:
+                    continue
+                if exists and owner["asset_id"] == asset["id"]:
+                    add(name, ctx_id, ctx_name, "UNCHANGED")
+                    continue
+                entity = _fake_prepare_parameter_with_asset(
+                    name, asset_id=asset["id"], asset_name=asset["name"], description=owner["description"] if owner else None
+                )
+                entity.parameter.sensitive = bool(owner and owner["sensitive"])
+                add(name, ctx_id, ctx_name, "BIND" if exists else "CREATE", entity)
+        return plan
+
+    def apply_parameter_changes(self, plan):
+        assert not plan["errors"]
+        for ctx_id, entities in plan["changes"].items():
+            current = self.parameter_contexts[ctx_id]
+            self._submit(ctx_id, types.SimpleNamespace(
+                id=ctx_id, name=current.component.name, parameters=entities, inherited_parameter_contexts=None,
+            ))
+        return list(plan["changes"])
 
     def list_assets(self, context_id):
         return [
@@ -277,27 +345,26 @@ class _Harness:
 
 
 def _load_assets_module(import_cd_module):
+    return import_cd_module("manage_assets", {})
+
+
+def _load_parameters_module(import_cd_module):
     return import_cd_module(
-        "manage_assets",
-        {"manage_flows": types.SimpleNamespace(configure_nifi=lambda *args, **kwargs: None)},
+        "manage_parameters",
+        {"manage_assets": _load_assets_module(import_cd_module)},
     )
 
 
 def _load_root_module(import_cd_module):
-    assets_module = _load_assets_module(import_cd_module)
-    parameters_module = import_cd_module(
-        "manage_parameters",
-        {"manage_flows": types.SimpleNamespace(configure_nifi=lambda *args, **kwargs: None)},
-    )
     root_module = import_cd_module(
         "manage_root_parameter_context",
         {
             "manage_flows": types.SimpleNamespace(configure_nifi=lambda *args, **kwargs: None),
-            "manage_assets": assets_module,
-            "manage_parameters": parameters_module,
+            "manage_assets": _load_assets_module(import_cd_module),
+            "manage_parameters": _load_parameters_module(import_cd_module),
         },
     )
-    return root_module, assets_module
+    return root_module, None
 
 
 def _asset_spec(name="driver.jar", url="https://example.invalid/driver.jar", parameter="Database Driver"):
@@ -307,8 +374,8 @@ def _asset_spec(name="driver.jar", url="https://example.invalid/driver.jar", par
 def test_reconcile_root_parameter_context_creates_context_parameter_and_binding_preserving_state(fake_nipyapi, import_cd_module, monkeypatch):
     harness = _Harness()
     harness.install(fake_nipyapi)
-    module, assets_module = _load_root_module(import_cd_module)
-    monkeypatch.setattr(assets_module, "_download_file", lambda url: b"driver-bytes")
+    module, _ = _load_root_module(import_cd_module)
+    harness.download = lambda _url: b"driver-bytes"
 
     module.reconcile_root_parameter_context(
         {"assets": [_asset_spec()]},
@@ -340,8 +407,7 @@ def test_reconcile_root_parameter_context_uses_existing_direct_context_and_skips
     harness.process_groups["root"] = harness.root_pg
     harness.assets_by_context[context.id]["driver.jar"] = _asset("asset-1", "driver.jar", missing_content=False)
     harness.install(fake_nipyapi)
-    module, assets_module = _load_root_module(import_cd_module)
-    monkeypatch.setattr(assets_module, "_download_file", lambda _url: pytest.fail("download should not run"))
+    module, _ = _load_root_module(import_cd_module)
 
     module.reconcile_root_parameter_context(
         {"assets": [_asset_spec()]},
@@ -361,8 +427,7 @@ def test_reconcile_root_parameter_context_reuses_exact_name_context_and_attaches
     harness.parameter_contexts[context.id] = context
     harness.assets_by_context[context.id]["driver.jar"] = _asset("asset-1", "driver.jar", missing_content=False)
     harness.install(fake_nipyapi)
-    module, assets_module = _load_root_module(import_cd_module)
-    monkeypatch.setattr(assets_module, "_download_file", lambda _url: pytest.fail("download should not run"))
+    module, _ = _load_root_module(import_cd_module)
 
     module.reconcile_root_parameter_context(
         {"assets": [_asset_spec()]},
@@ -391,8 +456,7 @@ def test_reconcile_root_parameter_context_rejects_incompatible_asset_parameter_b
     harness.root_pg = _process_group("root", context_ref=_parameter_context_ref(context.id, context.component.name))
     harness.process_groups["root"] = harness.root_pg
     harness.install(fake_nipyapi)
-    module, assets_module = _load_root_module(import_cd_module)
-    monkeypatch.setattr(assets_module, "_download_file", lambda _url: pytest.fail("download should not run"))
+    module, _ = _load_root_module(import_cd_module)
 
     with pytest.raises(RuntimeError, match=pattern):
         module.reconcile_root_parameter_context(
@@ -437,8 +501,8 @@ def test_reconcile_root_parameter_context_reuploads_missing_content(fake_nipyapi
     harness.process_groups["root"] = harness.root_pg
     harness.assets_by_context[context.id]["driver.jar"] = _asset("stale-asset", "driver.jar", missing_content=True)
     harness.install(fake_nipyapi)
-    module, assets_module = _load_root_module(import_cd_module)
-    monkeypatch.setattr(assets_module, "_download_file", lambda _url: b"replacement")
+    module, _ = _load_root_module(import_cd_module)
+    harness.download = lambda _url: b"replacement"
 
     module.reconcile_root_parameter_context(
         {"assets": [_asset_spec()]},
@@ -644,7 +708,7 @@ def test_reconcile_root_parameter_context_rejects_sensitive_or_asset_bound_param
     assert harness.submit_bodies == []
 
 
-def test_reconcile_root_parameter_context_orders_inherit_then_parameters_then_assets(fake_nipyapi, import_cd_module, monkeypatch):
+def test_reconcile_root_parameter_context_inherits_uploads_then_sends_one_update(fake_nipyapi, import_cd_module, monkeypatch):
     harness = _Harness()
     provider = _parameter_context("pc-provider", "Provider POSTGRES")
     root_context = _parameter_context(
@@ -660,8 +724,8 @@ def test_reconcile_root_parameter_context_orders_inherit_then_parameters_then_as
     harness.root_pg = _process_group("root", context_ref=_parameter_context_ref(root_context.id, root_context.component.name))
     harness.process_groups["root"] = harness.root_pg
     harness.install(fake_nipyapi)
-    module, assets_module = _load_root_module(import_cd_module)
-    monkeypatch.setattr(assets_module, "_download_file", lambda _url: b"driver-bytes")
+    module, _ = _load_root_module(import_cd_module)
+    harness.download = lambda _url: b"driver-bytes"
 
     module.reconcile_root_parameter_context(
         {
@@ -676,18 +740,15 @@ def test_reconcile_root_parameter_context_orders_inherit_then_parameters_then_as
 
     assert [event for event in harness.events if event.startswith("submit:") or event.startswith("create-asset:")] == [
         "submit:req-1",
-        "submit:req-2",
         "create-asset:driver.jar",
-        "submit:req-3",
+        "submit:req-2",
     ]
     first_body = harness.submit_bodies[0][1]
     second_body = harness.submit_bodies[1][1]
-    third_body = harness.submit_bodies[2][1]
     assert [ctx.component.name for ctx in first_body.component.inherited_parameter_contexts] == ["Provider POSTGRES"]
     second_parameters = {entity.parameter.name: entity.parameter for entity in second_body.component.parameters}
     assert second_parameters["Shared Query Timeout"].value == "30 sec"
-    third_parameters = {entity.parameter.name: entity.parameter for entity in third_body.component.parameters}
-    assert [(ref.id, ref.name) for ref in third_parameters["Database Driver"].referenced_assets] == [("asset-1", "driver.jar")]
+    assert [(ref.id, ref.name) for ref in second_parameters["Database Driver"].referenced_assets] == [("asset-1", "driver.jar")]
 
 
 @pytest.mark.parametrize(
@@ -724,8 +785,7 @@ def test_root_parameter_context_updates_do_not_resend_masked_sensitive_parameter
     if provider_context_names:
         harness.parameter_contexts["pc-provider"] = _parameter_context("pc-provider", "Provider POSTGRES")
     harness.install(fake_nipyapi)
-    module, assets_module = _load_root_module(import_cd_module)
-    monkeypatch.setattr(assets_module, "_download_file", lambda _url: pytest.fail("download should not run"))
+    module, _ = _load_root_module(import_cd_module)
 
     module.reconcile_root_parameter_context(
         spec,
@@ -756,129 +816,93 @@ def test_reconcile_root_parameter_context_absent_spec_is_noop(fake_nipyapi, impo
     assert harness.submit_bodies == []
 
 
-def test_download_file_rejects_non_http_urls_without_opening(import_cd_module, monkeypatch):
-    module = _load_assets_module(import_cd_module)
-    monkeypatch.setattr(module.urllib.request, "urlopen", lambda *args, **kwargs: pytest.fail("urlopen should not run"))
-
-    with pytest.raises(RuntimeError, match="must use http or https"):
-        module._download_file("file:///etc/passwd")
-
-
-def test_download_file_enforces_timeout_and_size_limit_without_logging_url(import_cd_module, monkeypatch, capsys):
-    module = _load_assets_module(import_cd_module)
-
-    class Response:
-        headers = {"Content-Length": "3"}
-
-        def geturl(self):
-            return "https://example.invalid/path/driver.jar"
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_args):
-            return False
-
-        def read(self, size):
-            assert size == module.ASSET_DOWNLOAD_MAX_BYTES + 1
-            return b"jar"
-
-    calls = []
-    monkeypatch.setattr(
-        module.urllib.request,
-        "urlopen",
-        lambda request, timeout, context: calls.append((request.full_url, timeout, context)) or Response(),
-    )
-
-    assert module._download_file("https://user:secret@example.invalid/path/driver.jar?token=hidden") == b"jar"
-    assert calls[0][:2] == ("https://user:secret@example.invalid/path/driver.jar?token=hidden", 60)
-    assert calls[0][2].verify_mode == module.ssl.CERT_REQUIRED
-    output = capsys.readouterr().out
-    assert "driver.jar" in output
-    assert "secret" not in output
-    assert "token" not in output
-
-
-def test_download_file_rejects_oversized_content_length(import_cd_module, monkeypatch):
-    module = _load_assets_module(import_cd_module)
-
-    class Response:
-        headers = {"Content-Length": str(module.ASSET_DOWNLOAD_MAX_BYTES + 1)}
-
-        def geturl(self):
-            return "https://example.invalid/driver.jar"
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_args):
-            return False
-
-    monkeypatch.setattr(module.urllib.request, "urlopen", lambda *args, **kwargs: Response())
-
-    with pytest.raises(RuntimeError, match="exceeds"):
-        module._download_file("https://example.invalid/driver.jar")
-
-
-def test_download_file_rejects_redirect_to_non_http_scheme(import_cd_module, monkeypatch):
-    module = _load_assets_module(import_cd_module)
-
-    class Response:
-        headers = {}
-
-        def geturl(self):
-            return "ftp://example.invalid/driver.jar"
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_args):
-            return False
-
-    monkeypatch.setattr(module.urllib.request, "urlopen", lambda *args, **kwargs: Response())
-
-    with pytest.raises(RuntimeError, match="redirect URL must use http or https"):
-        module._download_file("https://example.invalid/driver.jar")
-
-
-def test_reconcile_flow_assets_still_targets_parameter_owner_context(fake_nipyapi, import_cd_module, monkeypatch):
+def _flow_harness(fake_nipyapi, shared_parameters, flow_parameters=None):
+    """A flow PG whose own context 'Flow' inherits 'Shared'."""
     harness = _Harness()
-    inherited_context = _parameter_context("pc-shared", "Shared", parameters=[_parameter("Database Driver")])
-    direct_context = _parameter_context("pc-flow", "Flow", inherited=[_parameter_context_ref("pc-shared", "Shared")])
-    harness.parameter_contexts[inherited_context.id] = inherited_context
-    harness.parameter_contexts[direct_context.id] = direct_context
+    harness.parameter_contexts["pc-shared"] = _parameter_context("pc-shared", "Shared", parameters=shared_parameters)
+    harness.parameter_contexts["pc-flow"] = _parameter_context(
+        "pc-flow", "Flow", parameters=flow_parameters, inherited=[_parameter_context_ref("pc-shared", "Shared")]
+    )
     harness.process_groups["flow-pg"] = _process_group(
-        "flow-pg",
-        name="Example Flow",
-        context_ref=_parameter_context_ref(direct_context.id, direct_context.component.name),
+        "flow-pg", name="Example Flow", context_ref=_parameter_context_ref("pc-flow", "Flow")
     )
     harness.install(fake_nipyapi)
-    module = _load_assets_module(import_cd_module)
-    monkeypatch.setattr(module, "_download_file", lambda _url: b"flow-driver")
+    return harness
 
-    module.reconcile_flow_assets(
-        "flow-pg",
-        [_asset_spec()],
-        pg_name="Example Flow",
-    )
+
+def _live(harness, context_id):
+    return {e.parameter.name: e.parameter for e in harness.parameter_contexts[context_id].component.parameters}
+
+
+def test_flow_assets_bind_in_owner_context_keeping_sensitivity(fake_nipyapi, import_cd_module):
+    harness = _flow_harness(fake_nipyapi, [_parameter("Database Driver", sensitive=True)])
+    harness.download = lambda _url: b"flow-driver"
+    module = _load_parameters_module(import_cd_module)
+
+    module.reconcile_flow_parameter_state("flow-pg", "Example Flow", assets=[_asset_spec()])
 
     assert harness.create_asset_calls[0]["context_id"] == "pc-shared"
-    parameter = {entity.parameter.name: entity.parameter for entity in harness.parameter_contexts["pc-shared"].component.parameters}["Database Driver"]
-    assert [(ref.id, ref.name) for ref in parameter.referenced_assets] == [("asset-1", "driver.jar")]
+    bound = _live(harness, "pc-shared")["Database Driver"]
+    assert [(ref.id, ref.name) for ref in bound.referenced_assets] == [("asset-1", "driver.jar")]
+    assert bound.sensitive is True
+    assert harness.submit_bodies[0][1].component.parameters[0].parameter.sensitive is True
 
 
-def test_reconcile_flow_assets_keeps_parameter_sensitivity_when_binding(fake_nipyapi, import_cd_module, monkeypatch):
-    harness = _Harness()
-    context = _parameter_context("pc-flow", "Flow", parameters=[_parameter("Database Driver", sensitive=True)])
-    harness.parameter_contexts[context.id] = context
-    harness.process_groups["flow-pg"] = _process_group(
-        "flow-pg", name="Example Flow", context_ref=_parameter_context_ref(context.id, context.component.name),
+def test_flow_values_overrides_and_assets_send_one_update_per_context(fake_nipyapi, import_cd_module):
+    harness = _flow_harness(
+        fake_nipyapi,
+        [_parameter("Host", value="old"), _parameter("Port", value="5432"), _parameter("Database Driver")],
+        flow_parameters=[_parameter("Schema", value="public")],
     )
-    harness.install(fake_nipyapi)
-    module = _load_assets_module(import_cd_module)
-    monkeypatch.setattr(module, "_download_file", lambda _url: b"flow-driver")
+    harness.download = lambda _url: b"flow-driver"
+    module = _load_parameters_module(import_cd_module)
 
-    module.reconcile_flow_assets("flow-pg", [_asset_spec()], pg_name="Example Flow")
+    module.reconcile_flow_parameter_state(
+        "flow-pg",
+        "Example Flow",
+        parameters={"Host": "new", "Port": "5432", "Schema": "cdc"},
+        overrides={"Port": "6543"},
+        assets=[_asset_spec()],
+    )
 
-    sent = harness.submit_bodies[0][1].component.parameters[0].parameter
-    assert sent.sensitive is True
+    assert sorted(ctx for ctx, _body in harness.submit_bodies) == ["pc-flow", "pc-shared"]
+    shared, flow = _live(harness, "pc-shared"), _live(harness, "pc-flow")
+    assert (shared["Host"].value, shared["Port"].value) == ("new", "5432")
+    assert shared["Database Driver"].referenced_assets[0].id == "asset-1"
+    assert (flow["Schema"].value, flow["Port"].value) == ("cdc", "6543")
+
+    harness.submit_bodies.clear()
+    module.reconcile_flow_parameter_state(
+        "flow-pg",
+        "Example Flow",
+        parameters={"Host": "new", "Schema": "cdc"},
+        overrides={"Port": "6543"},
+        assets=[_asset_spec()],
+    )
+    assert harness.submit_bodies == []
+
+
+def test_flow_unknown_parameter_fails_before_any_write(fake_nipyapi, import_cd_module):
+    harness = _flow_harness(fake_nipyapi, [_parameter("Host", value="old")])
+    module = _load_parameters_module(import_cd_module)
+
+    with pytest.raises(RuntimeError, match="'Missing' not found"):
+        module.reconcile_flow_parameter_state(
+            "flow-pg", "Example Flow", parameters={"Host": "new", "Missing": "x"}
+        )
+    with pytest.raises(RuntimeError, match="asset parameters not found in any context: Database Driver"):
+        module.reconcile_flow_parameter_state("flow-pg", "Example Flow", assets=[_asset_spec()])
+
+    assert harness.submit_bodies == []
+    assert harness.create_asset_calls == []
+
+
+def test_flow_parameter_cannot_also_be_asset_target(fake_nipyapi, import_cd_module):
+    harness = _flow_harness(fake_nipyapi, [_parameter("Database Driver")])
+    module = _load_parameters_module(import_cd_module)
+
+    with pytest.raises(RuntimeError, match="cannot also be asset targets: Database Driver"):
+        module.reconcile_flow_parameter_state(
+            "flow-pg", "Example Flow", parameters={"Database Driver": "x"}, assets=[_asset_spec()]
+        )
+    assert harness.submit_bodies == []

@@ -42,8 +42,7 @@ import nipyapi
 import yaml
 
 from manage_flows import configure_nifi, find_flow_pg_by_name, start_flow, get_root_pg_id
-from manage_parameters import reconcile_flow_parameters, add_inherited_parameter_contexts, resolve_value, apply_parameter_overrides
-from manage_assets import reconcile_flow_assets
+from manage_parameters import reconcile_flow_parameter_state, resolve_value
 from manage_parameter_providers import reconcile_parameter_providers, fetch_auto_provisioned_provider
 
 
@@ -178,28 +177,16 @@ def deploy(flow_path, config_path, runtime_url, pat):
     if auto_names:
         provider_context_names.extend(auto_names)
 
-    if provider_context_names:
-        pattern = config.get("provided_parameter_contexts")
-        if pattern:
-            filtered = [n for n in provider_context_names if re.fullmatch(pattern, n)]
-            if filtered:
-                print(f"[ci-deploy] Adding inherited contexts: {filtered}", file=sys.stderr)
-                add_inherited_parameter_contexts(pg_id, filtered, pg_name=group_name)
-
+    pattern = config.get("provided_parameter_contexts")
     flow_config = config.get("flow", {})
-
-    assets = flow_config.get("assets", [])
-    if assets:
-        reconcile_flow_assets(pg_id, assets, pg_name=group_name)
-
-    parameters = flow_config.get("parameters", {})
-    if parameters:
-        resolved = {k: resolve_value(v) if v else v for k, v in parameters.items()}
-        reconcile_flow_parameters(pg_id, resolved, pg_name=group_name)
-
-    overrides = flow_config.get("parameter_overrides", {})
-    if overrides:
-        apply_parameter_overrides(pg_id, overrides, pg_name=group_name)
+    reconcile_flow_parameter_state(
+        pg_id,
+        group_name,
+        parameters=flow_config.get("parameters"),
+        overrides=flow_config.get("parameter_overrides"),
+        assets=flow_config.get("assets"),
+        inherit=[n for n in provider_context_names if pattern and re.fullmatch(pattern, n)],
+    )
 
     print(f"[ci-deploy] Starting flow '{group_name}'...", file=sys.stderr)
     start_flow(pg_id, group_name)

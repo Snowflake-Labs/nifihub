@@ -47,9 +47,9 @@ def _orchestrate_stubs(call_order, flow_pg_lookup=None):
     )
     manage_parameters = types.SimpleNamespace(
         resolve_value=lambda value: value,
-        reconcile_flow_parameters=lambda *args, **kwargs: call_order.append("parameters"),
-        add_inherited_parameter_contexts=lambda *args, **kwargs: call_order.append("inherit"),
-        apply_parameter_overrides=lambda *args, **kwargs: call_order.append("overrides"),
+        reconcile_flow_parameter_state=lambda pg_id, pg_name, **kwargs: call_order.append(
+            f"parameters:{pg_name}:{sorted(k for k, v in kwargs.items() if v)}"
+        ),
     )
     setup_registry_client = types.SimpleNamespace(
         setup=lambda *args, **kwargs: None,
@@ -65,9 +65,7 @@ def _orchestrate_stubs(call_order, flow_pg_lookup=None):
         start_flow=lambda pg_id, pg_name="": call_order.append(f"start:{pg_name}:{pg_id}"),
         stop_flow=lambda pg_id, pg_name="": call_order.append(f"stop:{pg_name}:{pg_id}"),
     )
-    manage_assets = types.SimpleNamespace(
-        reconcile_flow_assets=lambda *args, **kwargs: call_order.append("assets"),
-    )
+    manage_assets = types.SimpleNamespace()
     manage_root_parameter_context = types.SimpleNamespace(
         reconcile_root_parameter_context=lambda *args, **kwargs: call_order.append("root-context"),
     )
@@ -149,9 +147,7 @@ def test_reconcile_flows_applies_bindings_after_assets_and_before_start(fake_nip
 
     assert call_order == [
         "reconcile_flows",
-        "assets",
-        "parameters",
-        "overrides",
+        "parameters:Example Flow:['assets', 'overrides', 'parameters']",
         "bindings:Example Flow",
         "start:Example Flow:pg-Example Flow",
     ]
