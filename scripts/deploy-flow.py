@@ -32,22 +32,8 @@ import sys
 import nipyapi
 
 
-def _summarise(entity):
-    """Name, short type, state and validation of a processor or controller service."""
-    component = entity.component
-    entry = {
-        "name": component.name,
-        "type": component.type.rsplit(".", 1)[-1],
-        "state": component.state,
-        "validation_status": component.validation_status,
-    }
-    if component.validation_errors:
-        entry["validation_errors"] = component.validation_errors
-    return entry
-
-
 def deploy(flow_path, runtime_url, pat):
-    """Upload a flow definition to the Snowflake runtime and return deployment summary."""
+    """Upload a flow definition to the Snowflake runtime and return its status with components."""
     base = re.sub(r"/nifi-api/?$", "", re.sub(r"/nifi/?$", "", runtime_url.rstrip("/")))
     nipyapi.utils.set_endpoint(base + "/nifi-api")
     nipyapi.security.set_service_auth_token(service="nifi", token=pat)
@@ -60,15 +46,9 @@ def deploy(flow_path, runtime_url, pat):
     )
     print("Deployed process group: %s (%s)" % (pg.component.name, pg.id), file=sys.stderr)
 
-    services = nipyapi.canvas.list_all_controllers(pg.id, descendants=True, include_ancestors=False)
-    summary = {
-        "pg_id": pg.id,
-        "name": pg.component.name,
-        "processors": [_summarise(p) for p in nipyapi.canvas.list_all_processors(pg.id) or []],
-        "controller_services": [_summarise(cs) for cs in services or []],
-    }
-    print(json.dumps(summary))
-    return summary
+    status = nipyapi.ci.get_status(pg.id, include_components=True)
+    print(json.dumps(status))
+    return status
 
 
 def main():

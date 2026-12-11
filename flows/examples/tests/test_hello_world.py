@@ -167,25 +167,11 @@ class TestRuntimeExecution:
             )
 
     def test_no_processors_stopped(self, nifi_runtime, running_flow):
-        flow = nifi_runtime.canvas.get_flow(running_flow)
-        processors = flow.process_group_flow.flow.processors or []
-        stopped = [
-            p for p in processors
-            if p.status.run_status == "Stopped"
-        ]
-        assert len(stopped) == 0, (
-            f"{len(stopped)} processor(s) are stopped: " +
-            ", ".join(p.component.name for p in stopped)
-        )
+        processors = nifi_runtime.ci.get_status(running_flow, include_components=True)["processors"]
+        stopped = [p["name"] for p in processors if p["status"] == "Stopped"]
+        assert not stopped, f"{len(stopped)} processor(s) are stopped: " + ", ".join(stopped)
 
     def test_no_invalid_processors(self, nifi_runtime, running_flow):
-        flow = nifi_runtime.canvas.get_flow(running_flow)
-        processors = flow.process_group_flow.flow.processors or []
-        invalid = [
-            p for p in processors
-            if p.status.run_status == "Invalid"
-        ]
-        assert len(invalid) == 0, (
-            f"{len(invalid)} processor(s) are invalid: " +
-            ", ".join(p.component.name for p in invalid)
-        )
+        processors = nifi_runtime.ci.get_status(running_flow, include_components=True)["processors"]
+        invalid = [p["name"] for p in processors if p["status"] == "Invalid"]
+        assert not invalid, f"{len(invalid)} processor(s) are invalid: " + ", ".join(invalid)
