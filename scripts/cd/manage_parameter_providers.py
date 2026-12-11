@@ -18,21 +18,20 @@ import re
 
 import nipyapi
 
-from manage_controller_services import list_controller_services
 from manage_flows import configure_nifi
 
 
 def _build_cs_map():
     """Return {cs_name: cs_id} for all existing controller-level services."""
-    return {cs.component.name: cs.component.id for cs in list_controller_services()}
+    return {cs.component.name: cs.component.id for cs in nipyapi.canvas.list_all_management_controllers() or []}
 
 
 def find_parameter_provider(name):
-    """Return the parameter provider with this exact name, or None; several raise."""
-    pp = nipyapi.parameters.get_parameter_provider(name, identifier_type="name", greedy=False)
-    if isinstance(pp, list):
-        raise RuntimeError(f"Several parameter providers are named '{name}'")
-    return pp
+    """The parameter provider with exactly this name, or None; several with the name raise."""
+    return nipyapi.utils.resolve_entity(
+        name, nipyapi.parameters.get_parameter_provider, nipyapi.nifi.ParameterProviderEntity,
+        strict="ambiguous", greedy=False, identifier_type="name",
+    )
 
 
 def _fetch_and_apply(pp, sensitive_pattern):

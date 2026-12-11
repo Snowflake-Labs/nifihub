@@ -62,6 +62,8 @@ Only one deployment per account is allowed.
 | `flows` | No | Array of flow definitions |
 | `connectors` | No | Array of Openflow connector definitions |
 
+**Names of NiFi objects** (flows, controller services, registry clients, parameter providers, parameter contexts, service-binding targets) match the live object exactly, including case, as NiFi itself does. A name that matches more than one live object is an error, never a first match: rename the objects in NiFi to be unique. Snowflake object names (runtimes, deployments, network rules, connectors) follow Snowflake's rules, where unquoted identifiers are case-insensitive.
+
 ### Network Rule
 
 | Field | Required | Description |
@@ -226,6 +228,7 @@ Rules and behavior:
 - Only declared binding properties are managed. Omitted properties are left untouched. Explicit `null` removes an optional or dynamic property.
 - Required controller service properties cannot be removed with `null`; NiFi Hub rejects the removal rather than reporting success.
 - Before changing any bound target, NiFi Hub quiesces the whole imported flow. The final `start` value then re-establishes the declared running state.
+- If a binding fails, every target already changed gets its original values and state back, and the processors that were running before the quiesce are started again.
 - Existing descriptors must identify a controller service and must not be sensitive. Sensitive service-binding properties are not supported in the first version.
 - When the property does not exist yet, NiFi Hub probes it as a dynamic property, re-fetches the descriptor, and rolls back if the property did not materialize as a non-sensitive controller-service reference.
 - Every apply re-checks bindings after flow import/version update, parameter inheritance, parameter updates, overrides, and asset reconciliation. Matching binding values are a no-op; validation health is reported separately.

@@ -19,15 +19,10 @@ import sys
 
 import nipyapi
 
-from manage_flows import configure_nifi, list_process_groups
-from manage_controller_services import list_controller_services, list_root_pg_controller_services
+from manage_flows import configure_nifi, list_flow_pgs
+from manage_controller_services import list_root_pg_controller_services
 from manage_service_bindings import build_root_pg_service_uuid_to_name_map, describe_flow_service_bindings
-from setup_registry_client import list_registry_clients
 from safe_exceptions import format_safe_exception
-
-
-def list_parameter_providers():
-    return nipyapi.parameters.list_all_parameter_providers() or []
 
 
 def _registry_id_to_name(registries):
@@ -90,7 +85,7 @@ def _list_provider_context_names():
         component = getattr(ctx_ref, "component", None)
         ctx_name = getattr(component, "name", None) or getattr(ctx_ref, "name", None)
         provider_cfg = getattr(component, "parameter_provider_configuration", None)
-        if provider_cfg is None and ctx_id:
+        if component is None and ctx_id:
             try:
                 full_context = nipyapi.parameters.get_parameter_context(ctx_id, identifier_type="id")
             except Exception:
@@ -106,9 +101,9 @@ def _list_provider_context_names():
 
 
 def _describe_root_parameter_context(desired_spec):
-    root_pg_id = nipyapi.canvas.get_root_pg_id()
     if not desired_spec:
         return {}
+    root_pg_id = nipyapi.canvas.get_root_pg_id()
 
     try:
         provider_context_names = _list_provider_context_names()
@@ -290,10 +285,10 @@ def get_flow_parameters(pg_id):
 def describe_nifi_state(runtime_url, pat=None, nifi_auth=None, desired_flows=None, desired_root_parameter_context=None):
     configure_nifi(runtime_url, pat=pat, nifi_auth=nifi_auth)
 
-    registries = list_registry_clients()
+    registries = nipyapi.versioning.list_registry_clients().registries or []
     reg_id_map = _registry_id_to_name(registries)
 
-    cs_list = list_controller_services()
+    cs_list = nipyapi.canvas.list_all_management_controllers() or []
     controller_services = []
     for cs in cs_list:
         controller_services.append({
@@ -315,7 +310,7 @@ def describe_nifi_state(runtime_url, pat=None, nifi_auth=None, desired_flows=Non
         })
     root_pg_service_uuid_to_name = build_root_pg_service_uuid_to_name_map(root_pg_controller_services)
 
-    pp_list = list_parameter_providers()
+    pp_list = nipyapi.parameters.list_all_parameter_providers() or []
     parameter_providers = []
     for pp in pp_list:
         parameter_providers.append({
@@ -332,11 +327,11 @@ def describe_nifi_state(runtime_url, pat=None, nifi_auth=None, desired_flows=Non
             "properties": _clean_properties(rc.component.properties),
         })
 
-    process_groups = list_process_groups()
+    process_groups = list_flow_pgs()
     flows = []
     parameters = {}
     desired_flows_by_name = {
-        flow["name"].upper(): flow for flow in (desired_flows or []) if flow.get("name")
+        flow["name"]: flow for flow in (desired_flows or []) if flow.get("name")
     }
 
     for pg in process_groups:
@@ -364,7 +359,7 @@ def describe_nifi_state(runtime_url, pat=None, nifi_auth=None, desired_flows=Non
         else:
             flow_entry["running"] = False
 
-        desired_flow = desired_flows_by_name.get(pg.component.name.upper(), {})
+        desired_flow = desired_flows_by_name.get(pg.component.name, {})
         if desired_flow.get("service_bindings"):
             flow_entry["service_bindings"] = describe_flow_service_bindings(
                 pg.id,

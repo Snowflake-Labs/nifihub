@@ -21,6 +21,8 @@ import re
 import sys
 from collections import defaultdict
 
+import nipyapi
+
 from manage_deployment import (
     create_deployment, alter_deployment, delete_deployment, describe_deployment, snow_sql
 )
@@ -31,12 +33,11 @@ from manage_runtime import (
     suspend_runtime, resume_runtime
 )
 from manage_parameters import resolve_value
-from setup_registry_client import setup as setup_registry, find_registry_client, delete_registry_client
-from manage_flows import reconcile_flows, delete_flows, find_flow_pg_by_name, configure_nifi, nifi_api_url, start_flow, stop_flow
+from setup_registry_client import setup as setup_registry, find_registry_client
+from manage_flows import reconcile_flows, delete_flows, find_flow_pg_by_name, configure_nifi, nifi_api_url, start_flow
 from manage_parameters import reconcile_flow_parameter_state
 from manage_controller_services import (
     reconcile_controller_services, delete_controller_services,
-    reconcile_root_pg_controller_services, delete_root_pg_controller_services,
 )
 from manage_root_parameter_context import reconcile_root_parameter_context
 from manage_parameter_providers import reconcile_parameter_providers, delete_parameter_providers, fetch_auto_provisioned_provider
@@ -164,7 +165,7 @@ def _reconcile_root_pg_controller_services(rt, runtime_url):
     if not services:
         return
     nifi_pat = _get_nifi_pat()
-    reconcile_root_pg_controller_services(services, runtime_url, nifi_pat, nifi_auth=_get_nifi_auth(rt))
+    reconcile_controller_services(services, runtime_url, nifi_pat, nifi_auth=_get_nifi_auth(rt), root_pg=True)
 
 
 def _format_blocked_entries(entries):
@@ -201,7 +202,7 @@ def _delete_root_pg_controller_services(services, runtime_url, nifi_auth=None):
     if not services:
         return
     nifi_pat = _get_nifi_pat()
-    delete_root_pg_controller_services(services, runtime_url, nifi_pat, nifi_auth=nifi_auth)
+    delete_controller_services(services, runtime_url, nifi_pat, nifi_auth=nifi_auth, root_pg=True)
 
 
 def _reconcile_parameter_providers(rt, runtime_url):
@@ -254,7 +255,8 @@ def _delete_flow_registries(to_delete, runtime_url, rt):
     for rc in to_delete:
         existing = find_registry_client(rc["name"])
         if existing:
-            delete_registry_client(existing)
+            nipyapi.versioning.delete_registry_client(existing)
+            print(f"[registry] Deleted Flow Registry Client '{rc['name']}'")
         else:
             print(f"[registry] '{rc['name']}' not found, skipping delete")
 
@@ -328,7 +330,8 @@ def _reconcile_flows(rt, runtime_url, provider_context_names=None):
         for flow_spec in flows_to_stop:
             pg = find_flow_pg_by_name(flow_spec["name"])
             if pg:
-                stop_flow(pg.id, flow_spec["name"])
+                nipyapi.ci.stop_flow(pg.id, disable_controllers=True)
+                print(f"[flow] '{flow_spec['name']}' stopped")
             else:
                 print(f"[flow] PG '{flow_spec['name']}' not found — skipping stop")
 

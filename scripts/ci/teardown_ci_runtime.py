@@ -31,12 +31,13 @@ import traceback
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "cd"))
 
+import nipyapi
 import yaml
 
 from manage_deployment import snow_sql
 from manage_eai import delete_runtime_eai
 from manage_runtime import delete_runtime, describe_runtime
-from manage_flows import configure_nifi, list_process_groups, nifi_api_url, stop_flow
+from manage_flows import configure_nifi, list_flow_pgs, nifi_api_url
 
 
 def get_conn():
@@ -66,10 +67,9 @@ def get_runtime_url(database, schema, runtime_name, conn):
 def stop_all_flows(runtime_url, nifi_pat):
     try:
         configure_nifi(runtime_url, nifi_pat)
-        pgs = list_process_groups()
-        for pg in pgs:
+        for pg in list_flow_pgs():
             try:
-                stop_flow(pg.id, pg.component.name)
+                nipyapi.ci.stop_flow(pg.id, disable_controllers=True)
             except Exception as e:
                 print(f"[ci] Could not stop PG '{pg.component.name}': {e}", file=sys.stderr)
     except Exception as e:

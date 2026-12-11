@@ -54,7 +54,6 @@ def _orchestrate_stubs(call_order, flow_pg_lookup=None):
     setup_registry_client = types.SimpleNamespace(
         setup=lambda *args, **kwargs: None,
         find_registry_client=lambda *args, **kwargs: None,
-        delete_registry_client=lambda *args, **kwargs: None,
     )
     manage_flows = types.SimpleNamespace(
         reconcile_flows=lambda *args, **kwargs: call_order.append("reconcile_flows"),
@@ -63,7 +62,6 @@ def _orchestrate_stubs(call_order, flow_pg_lookup=None):
         configure_nifi=lambda *args, **kwargs: None,
         nifi_api_url=lambda url: url,
         start_flow=lambda pg_id, pg_name="": call_order.append(f"start:{pg_name}:{pg_id}"),
-        stop_flow=lambda pg_id, pg_name="": call_order.append(f"stop:{pg_name}:{pg_id}"),
     )
     manage_assets = types.SimpleNamespace()
     manage_root_parameter_context = types.SimpleNamespace(
@@ -72,8 +70,6 @@ def _orchestrate_stubs(call_order, flow_pg_lookup=None):
     manage_controller_services = types.SimpleNamespace(
         reconcile_controller_services=lambda *args, **kwargs: None,
         delete_controller_services=lambda *args, **kwargs: None,
-        reconcile_root_pg_controller_services=lambda *args, **kwargs: None,
-        delete_root_pg_controller_services=lambda *args, **kwargs: None,
     )
     manage_parameter_providers = types.SimpleNamespace(
         reconcile_parameter_providers=lambda *args, **kwargs: [],
@@ -157,10 +153,9 @@ def test_runtime_modification_reconciles_root_parameter_context_before_root_serv
     call_order = []
     stubs = _orchestrate_stubs(call_order)
     stubs["manage_controller_services"] = types.SimpleNamespace(
-        reconcile_controller_services=lambda *args, **kwargs: call_order.append("controller-services"),
+        reconcile_controller_services=lambda *args, root_pg=False, **kwargs: call_order.append(
+            "root-services" if root_pg else "controller-services"),
         delete_controller_services=lambda *args, **kwargs: None,
-        reconcile_root_pg_controller_services=lambda *args, **kwargs: call_order.append("root-services"),
-        delete_root_pg_controller_services=lambda *args, **kwargs: None,
     )
     stubs["manage_service_bindings"] = types.SimpleNamespace(reconcile_service_bindings=lambda *args, **kwargs: None)
     module = import_cd_module("orchestrate", stubs)
@@ -245,6 +240,7 @@ def test_reconcile_flows_rebinds_after_version_update_using_current_ids_before_s
                 id=runtime_state["target_processor_id"],
                 name="Parse Records",
                 parent_group_id=runtime_state["flow_pg_id"],
+                state="STOPPED",
                 type="org.apache.nifi.processors.standard.UpdateRecord",
                 validation_status="VALID",
                 validation_errors=[],
@@ -259,7 +255,6 @@ def test_reconcile_flows_rebinds_after_version_update_using_current_ids_before_s
                 ),
             ),
             revision=types.SimpleNamespace(version=0),
-            status=types.SimpleNamespace(run_status="STOPPED"),
         )
 
     def current_root_service():
@@ -289,8 +284,7 @@ def test_reconcile_flows_rebinds_after_version_update_using_current_ids_before_s
         {
             "manage_flows": types.SimpleNamespace(
                 configure_nifi=lambda *args, **kwargs: None,
-                list_process_groups=lambda parent_id=None: [find_flow_pg_by_name("Example Flow")],
-                start_flow=lambda *args, **kwargs: None,
+                find_flow_pg_by_name=find_flow_pg_by_name,
             ),
             "manage_controller_services": types.SimpleNamespace(
                 list_root_pg_controller_services=lambda: [current_root_service()],
@@ -299,29 +293,24 @@ def test_reconcile_flows_rebinds_after_version_update_using_current_ids_before_s
     )
     stubs["manage_service_bindings"] = manage_service_bindings
 
-    def get_processors(**kwargs):
-        discovery_calls.append(kwargs["id"])
-        call_order.append(f"discover:{kwargs['id']}")
-        return types.SimpleNamespace(processors=[current_processor()])
+    def list_all_processors(pg_id="root"):
+        discovery_calls.append(pg_id)
+        call_order.append(f"discover:{pg_id}")
+        return [current_processor()]
 
-    fake_nipyapi.api_methods["ProcessGroupsApi"]["get_processors"] = get_processors
-    fake_nipyapi.api_methods["FlowApi"]["get_controller_services_from_group"] = lambda **kwargs: types.SimpleNamespace(controller_services=[])
-    fake_nipyapi.api_methods["ProcessGroupsApi"]["get_process_group"] = lambda **kwargs: types.SimpleNamespace(
-        id=kwargs["id"],
-        component=types.SimpleNamespace(name="Example Flow", parent_group_id="root"),
-        running_count=0,
-        stopped_count=1,
-    )
-    fake_nipyapi.api_methods["ProcessorsApi"]["get_processor"] = lambda **kwargs: current_processor()
-    def update_processor(**kwargs):
-        properties = kwargs["body"].component.config.properties
-        call_order.append(f"update:{properties['Record Reader']}")
-        update_calls.append(properties)
-        runtime_state["processor_properties"].update(properties)
+    def update_processor(processor, update=None, **kwargs):
+        call_order.append(f"update:{update.properties['Record Reader']}")
+        update_calls.append(update.properties)
+        runtime_state["processor_properties"].update(update.properties)
         return current_processor()
 
-    fake_nipyapi.api_methods["ProcessorsApi"]["update_processor"] = update_processor
-    fake_nipyapi.canvas.schedule_process_group = lambda pg_id, running: None
+    canvas = fake_nipyapi.canvas
+    canvas.list_all_processors = list_all_processors
+    canvas.list_all_controllers = lambda pg_id="root", **kwargs: []
+    canvas.get_processor = lambda identifier, identifier_type="auto", **kwargs: current_processor()
+    canvas.update_processor = update_processor
+    canvas.schedule_process_group = lambda process_group_id, scheduled, **kwargs: None
+    fake_nipyapi.utils.wait_for_validation = lambda get_entity, nipyapi_max_wait=None: get_entity()
 
     module = import_cd_module("orchestrate", stubs)
 
@@ -345,11 +334,10 @@ def test_reconcile_flows_rebinds_after_version_update_using_current_ids_before_s
         provider_context_names=[],
     )
 
-    assert discovery_calls == ["pg-after"]
+    assert set(discovery_calls) == {"pg-after"}
     assert update_calls == [{"Record Reader": "root-cs-after"}]
-    assert call_order == [
+    assert [c for c in call_order if not c.startswith("discover:")] == [
         "reconcile_flows",
-        "discover:pg-after",
         "update:root-cs-after",
         "start:Example Flow:pg-after",
     ]

@@ -14,73 +14,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 import types
 
 import pytest
 
 
-def _entity(name=None, entity_id=None, component_kwargs=None, revision_version=0, status_kwargs=None):
-    component = types.SimpleNamespace(name=name, id=entity_id, **(component_kwargs or {}))
-    entity = types.SimpleNamespace(id=entity_id, component=component, revision=types.SimpleNamespace(version=revision_version))
-    if status_kwargs is not None:
-        entity.status = types.SimpleNamespace(**status_kwargs)
-    return entity
-
-
-def _processor_entity(
-    name,
-    entity_id,
-    parent_group_id,
-    properties=None,
-    descriptors=None,
-    validation_status="VALID",
-    validation_errors=None,
-    run_status="STOPPED",
-    revision_version=0,
-):
-    return _entity(
-        name=name,
-        entity_id=entity_id,
-        component_kwargs={
-            "parent_group_id": parent_group_id,
-            "type": "org.apache.nifi.processors.standard.UpdateRecord",
-            "validation_status": validation_status,
-            "validation_errors": validation_errors or [],
-            "config": types.SimpleNamespace(
-                properties=dict(properties or {}),
-                descriptors=dict(descriptors or {}),
-            ),
-        },
-        revision_version=revision_version,
-        status_kwargs={"run_status": run_status},
-    )
-
-
-def _controller_service_entity(
-    name,
-    entity_id,
-    parent_group_id,
-    properties=None,
-    descriptors=None,
-    validation_status="VALID",
-    validation_errors=None,
-    state="DISABLED",
-    revision_version=0,
-):
-    return _entity(
-        name=name,
-        entity_id=entity_id,
-        component_kwargs={
-            "parent_group_id": parent_group_id,
-            "type": "org.apache.nifi.lookup.RecordSetWriterLookup",
-            "validation_status": validation_status,
-            "validation_errors": validation_errors or [],
-            "properties": dict(properties or {}),
-            "descriptors": dict(descriptors or {}),
-            "state": state,
-        },
-        revision_version=revision_version,
-    )
+ROOT_SERVICES = [{"name": "CSV Reader", "type": "org.apache.nifi.json.JsonTreeReader"}]
 
 
 def _descriptor(identifies=True, sensitive=False, required=False, dynamic=False):
@@ -92,43 +32,383 @@ def _descriptor(identifies=True, sensitive=False, required=False, dynamic=False)
     )
 
 
-def _pg_entity(name, group_id, parent_group_id, running_count=0, stopped_count=1):
+def _processor(name, entity_id, group="flow-pg", properties=None, descriptors=None, state="STOPPED",
+               validation_status="VALID"):
     return types.SimpleNamespace(
-        id=group_id,
-        component=types.SimpleNamespace(name=name, parent_group_id=parent_group_id),
-        running_count=running_count,
-        stopped_count=stopped_count,
+        id=entity_id,
+        component=types.SimpleNamespace(
+            name=name, parent_group_id=group, state=state,
+            validation_status=validation_status, validation_errors=[],
+            config=types.SimpleNamespace(properties=dict(properties or {}), descriptors=dict(descriptors or {})),
+        ),
     )
 
 
-def _flow_pg(name="Example Flow", running=False):
-    return _pg_entity(name, "flow-pg", "root", running_count=1 if running else 0, stopped_count=0 if running else 1)
-
-
-def _manage_flows_module(flow_pgs=None, start_calls=None, start_error=None):
-    flow_pgs = flow_pgs or [_flow_pg()]
-
-    def start_flow(pg_id, pg_name=""):
-        if start_calls is not None:
-            start_calls.append((pg_id, pg_name))
-        if start_error is not None:
-            raise start_error
-
+def _service(name, entity_id, group="flow-pg", properties=None, descriptors=None, state="DISABLED",
+             validation_status="VALID", validation_errors=None):
     return types.SimpleNamespace(
+        id=entity_id,
+        component=types.SimpleNamespace(
+            name=name, parent_group_id=group, state=state,
+            validation_status=validation_status, validation_errors=list(validation_errors or []),
+            properties=dict(properties or {}), descriptors=dict(descriptors or {}),
+        ),
+    )
+
+
+def _group(name, group_id, parent_id):
+    return types.SimpleNamespace(id=group_id, component=types.SimpleNamespace(name=name, parent_group_id=parent_id))
+
+
+FLOW_PG = _group("Example Flow", "flow-pg", "root")
+
+
+class FakeNiFi:
+    """NiFi state served through the nipyapi functions manage_service_bindings calls.
+
+    Writes follow NiFi: None removes a property, and a property the component
+    does not describe becomes a dynamic one. on_write can change that per test.
+    """
+
+    def __init__(self, fake_nipyapi, processors=(), services=(), groups=()):
+        self.entities = {e.id: e for e in [*processors, *services]}
+        self.processor_ids = {p.id for p in processors}
+        self.groups = {g.id: g for g in [FLOW_PG, *groups]}
+        self.calls = []
+        self.on_write = None
+        canvas = fake_nipyapi.canvas
+        canvas.get_processor = lambda identifier, identifier_type="auto", **kw: copy.deepcopy(self.entities[identifier])
+        canvas.get_controller = lambda identifier, identifier_type="auto", **kw: copy.deepcopy(self.entities[identifier])
+        canvas.get_process_group = lambda identifier, identifier_type="auto", **kw: self.groups[identifier]
+        canvas.list_all_processors = lambda pg_id="root", **kw: [
+            copy.deepcopy(e) for i, e in self.entities.items() if i in self.processor_ids]
+        canvas.list_all_controllers = self.list_all_controllers
+        canvas.schedule_process_group = self.schedule_process_group
+        canvas.schedule_processor = self.schedule
+        canvas.schedule_controller = self.schedule
+        canvas.update_processor = lambda processor, update=None, **kw: self.write(processor, update.properties)
+        canvas.update_controller = lambda controller, update, **kw: self.write(controller, update.properties)
+        fake_nipyapi.utils.wait_for_validation = lambda get_entity, nipyapi_max_wait=None: get_entity()
+
+    def list_all_controllers(self, pg_id="root", descendants=True, include_reporting_tasks=False,
+                             include_ancestors=True):
+        self.calls.append(("list_controllers", descendants, include_ancestors))
+        return [copy.deepcopy(e) for i, e in self.entities.items() if i not in self.processor_ids]
+
+    def schedule_process_group(self, process_group_id, scheduled, **kwargs):
+        self.calls.append(("schedule_pg", process_group_id, scheduled))
+        if not scheduled:
+            for entity_id in self.processor_ids:
+                if self.entities[entity_id].component.state == "RUNNING":
+                    self.entities[entity_id].component.state = "STOPPED"
+
+    def schedule(self, entity, scheduled, refresh=True, **kwargs):
+        state = {True: "RUNNING", False: "STOPPED"}.get(scheduled, scheduled)
+        self.calls.append(("schedule", entity.id, state))
+        self.entities[entity.id].component.state = state
+        return True
+
+    def write(self, entity, properties):
+        self.calls.append(("write", entity.id, dict(properties)))
+        live = self.entities[entity.id]
+        if self.on_write:
+            self.on_write(live, properties)
+            return copy.deepcopy(live)
+        component = live.component
+        config = component.config if entity.id in self.processor_ids else component
+        for name, value in properties.items():
+            if value is None:
+                config.properties.pop(name, None)
+            else:
+                config.properties[name] = value
+                config.descriptors.setdefault(name, _descriptor(dynamic=True))
+        return copy.deepcopy(live)
+
+    def writes(self):
+        return [call[2] for call in self.calls if call[0] == "write"]
+
+
+def _module(import_cd_module, flow_pgs=None, root_services=None):
+    pgs = {pg.component.name: pg for pg in (flow_pgs or [FLOW_PG])}
+    manage_flows = types.SimpleNamespace(
         configure_nifi=lambda *args, **kwargs: None,
-        list_process_groups=lambda parent_id=None: flow_pgs,
-        start_flow=start_flow,
+        find_flow_pg_by_name=lambda name: pgs.get(name),
     )
-
-
-def _import_manage_service_bindings(import_cd_module, manage_flows, manage_controller_services):
+    root = root_services if root_services is not None else [_service("CSV Reader", "root-cs-1", "root")]
+    manage_controller_services = types.SimpleNamespace(list_root_pg_controller_services=lambda: root)
     return import_cd_module(
         "manage_service_bindings",
-        {
-            "manage_flows": manage_flows,
-            "manage_controller_services": manage_controller_services,
-        },
+        {"manage_flows": manage_flows, "manage_controller_services": manage_controller_services},
     )
+
+
+def _reconcile(module, target, properties, start=True, root_services=ROOT_SERVICES):
+    return module.reconcile_service_bindings(
+        {"name": "Example Flow", "start": start, "service_bindings": [{"target": target, "properties": properties}]},
+        root_services,
+        runtime_url="https://example.invalid/nifi-api",
+        nifi_pat="token",
+    )
+
+
+def test_processor_binding_quiesces_once_and_writes_service_id(fake_nipyapi, import_cd_module):
+    nifi = FakeNiFi(fake_nipyapi, processors=[_processor("Parse Records", "proc-1",
+                                                         descriptors={"Record Reader": _descriptor()})])
+    module = _module(import_cd_module)
+
+    assert _reconcile(module, "Parse Records", {"Record Reader": "CSV Reader"}) is True
+    assert [c for c in nifi.calls if c[0] == "schedule_pg"] == [("schedule_pg", "flow-pg", False)]
+    assert nifi.writes() == [{"Record Reader": "root-cs-1"}]
+
+
+def test_running_processor_is_stopped_before_write_and_started_after_failure(fake_nipyapi, import_cd_module):
+    proc = _processor("Lookup", "proc-1", state="RUNNING", descriptors={})
+    nifi = FakeNiFi(fake_nipyapi, processors=[proc])
+
+    def write(live, properties):
+        if properties["csv"] is not None:
+            live.component.config.descriptors["csv"] = _descriptor(identifies=False, dynamic=True)
+        live.component.config.properties.update({k: v for k, v in properties.items() if v is not None})
+
+    nifi.on_write = write
+    module = _module(import_cd_module)
+
+    with pytest.raises(RuntimeError, match="does not identify a controller service.*original values and run state were restored"):
+        _reconcile(module, "Lookup", {"csv": "CSV Reader"})
+    assert nifi.entities["proc-1"].component.state == "RUNNING"
+    assert ("schedule", "proc-1", True) in nifi.calls or ("schedule", "proc-1", "RUNNING") in nifi.calls
+
+
+def test_enabled_service_target_is_disabled_before_write_and_reenabled_on_rollback(fake_nipyapi, import_cd_module):
+    lookup = _service("Lookup", "cs-1", properties={"Record Reader": "root-cs-old"},
+                      descriptors={"Record Reader": _descriptor()}, state="ENABLED")
+    nifi = FakeNiFi(fake_nipyapi, services=[lookup])
+    module = _module(import_cd_module)
+
+    assert _reconcile(module, "Lookup", {"Record Reader": "CSV Reader"}, start=False) is True
+    assert nifi.calls.index(("schedule", "cs-1", "DISABLED")) < nifi.calls.index(
+        ("write", "cs-1", {"Record Reader": "root-cs-1"}))
+
+
+def test_dynamic_probe_success_writes_binding(fake_nipyapi, import_cd_module):
+    nifi = FakeNiFi(fake_nipyapi, processors=[_processor("Lookup", "proc-1")])
+    module = _module(import_cd_module)
+
+    assert _reconcile(module, "Lookup", {"csv": "CSV Reader"}) is True
+    assert nifi.writes() == [{"csv": "root-cs-1"}]
+
+
+def test_dynamic_probe_failure_rolls_back(fake_nipyapi, import_cd_module):
+    nifi = FakeNiFi(fake_nipyapi, processors=[_processor("Lookup", "proc-1")])
+
+    def write(live, properties):
+        config = live.component.config
+        if properties["csv"] is None:
+            config.properties.pop("csv", None)
+            config.descriptors.pop("csv", None)
+        else:
+            config.properties["csv"] = properties["csv"]
+            config.descriptors["csv"] = _descriptor(identifies=False, dynamic=True)
+
+    nifi.on_write = write
+    module = _module(import_cd_module)
+
+    with pytest.raises(RuntimeError, match="original values and run state were restored"):
+        _reconcile(module, "Lookup", {"csv": "CSV Reader"})
+    assert nifi.writes() == [{"csv": "root-cs-1"}, {"csv": None}]
+
+
+@pytest.mark.parametrize(
+    ("descriptor", "properties", "error"),
+    [
+        (_descriptor(required=True), {"Record Reader": None}, "required and cannot be removed"),
+        (_descriptor(identifies=False), {"Record Reader": "CSV Reader"}, "does not identify a controller service"),
+        (_descriptor(sensitive=True), {"Record Reader": "CSV Reader"}, "is sensitive and cannot be managed"),
+        (_descriptor(), {"Record Reader": "Missing Reader"}, "references unknown root PG controller service 'Missing Reader'"),
+    ],
+)
+def test_invalid_binding_fails_before_any_change(fake_nipyapi, import_cd_module, descriptor, properties, error):
+    lookup = _service("Lookup", "cs-1", properties={"Record Reader": "root-cs-1"},
+                      descriptors={"Record Reader": descriptor})
+    nifi = FakeNiFi(fake_nipyapi, services=[lookup])
+    module = _module(import_cd_module)
+
+    with pytest.raises(RuntimeError, match=error):
+        _reconcile(module, "Lookup", properties, start=False)
+    assert [c for c in nifi.calls if c[0] in ("schedule_pg", "schedule", "write")] == []
+
+
+def test_ambiguous_target_is_rejected_with_paths(fake_nipyapi, import_cd_module):
+    FakeNiFi(
+        fake_nipyapi,
+        processors=[_processor("Lookup", "proc-1", group="child-a", descriptors={"csv": _descriptor()})],
+        services=[_service("Lookup", "cs-1", group="child-b", descriptors={"csv": _descriptor()})],
+        groups=[_group("Nested A", "child-a", "flow-pg"), _group("Nested B", "child-b", "flow-pg")],
+    )
+    module = _module(import_cd_module)
+
+    with pytest.raises(RuntimeError, match=r"'Lookup' is ambiguous: processor at Example Flow/Nested A, "
+                                           r"controller_service at Example Flow/Nested B"):
+        _reconcile(module, "Lookup", {"csv": "CSV Reader"})
+
+
+def test_discover_targets_asks_for_descendant_services_only(fake_nipyapi, import_cd_module):
+    nifi = FakeNiFi(fake_nipyapi, services=[_service("Lookup", "cs-1")])
+    module = _module(import_cd_module)
+
+    assert [c["id"] for c in module.discover_service_binding_targets("flow-pg", "Example Flow")] == ["cs-1"]
+    assert ("list_controllers", True, False) in nifi.calls
+
+
+def test_flow_must_exist_by_exact_name(fake_nipyapi, import_cd_module):
+    FakeNiFi(fake_nipyapi)
+    module = _module(import_cd_module, flow_pgs=[_group("example flow", "flow-pg", "root")])
+
+    with pytest.raises(RuntimeError, match="Flow process group 'Example Flow' was not found"):
+        _reconcile(module, "Lookup", {"csv": "CSV Reader"})
+
+
+def test_validation_failure_restores_original_values(fake_nipyapi, import_cd_module):
+    nifi = FakeNiFi(fake_nipyapi, processors=[_processor("Lookup", "proc-1")])
+
+    def write(live, properties):
+        config = live.component.config
+        if properties["csv"] is None:
+            config.properties.pop("csv", None)
+            live.component.validation_status = "VALID"
+        else:
+            config.properties["csv"] = properties["csv"]
+            config.descriptors["csv"] = _descriptor(dynamic=True)
+            live.component.validation_status = "INVALID"
+            live.component.validation_errors = ["'csv' is invalid"]
+
+    nifi.on_write = write
+    module = _module(import_cd_module)
+
+    with pytest.raises(RuntimeError, match="did not validate after binding update: 'csv' is invalid"):
+        _reconcile(module, "Lookup", {"csv": "CSV Reader"})
+    assert nifi.writes() == [{"csv": "root-cs-1"}, {"csv": None}]
+
+
+def test_validation_timeout_fails_and_restores(fake_nipyapi, import_cd_module):
+    nifi = FakeNiFi(fake_nipyapi, processors=[_processor("Lookup", "proc-1")])
+    calls = {"n": 0}
+
+    def wait_for_validation(get_entity, nipyapi_max_wait=None):
+        calls["n"] += 1
+        raise ValueError("timed out")
+
+    fake_nipyapi.utils.wait_for_validation = wait_for_validation
+    module = _module(import_cd_module)
+
+    with pytest.raises(RuntimeError, match="still validating after the binding update"):
+        _reconcile(module, "Lookup", {"csv": "CSV Reader"})
+    assert nifi.writes() == [{"csv": "root-cs-1"}, {"csv": None}]
+
+
+def test_removal_that_does_not_take_restores_original_values(fake_nipyapi, import_cd_module):
+    proc = _processor("Lookup", "proc-1", properties={"Record Reader": "root-cs-1"},
+                      descriptors={"Record Reader": _descriptor(dynamic=True)})
+    nifi = FakeNiFi(fake_nipyapi, processors=[proc])
+    nifi.on_write = lambda live, properties: None
+    module = _module(import_cd_module)
+
+    with pytest.raises(RuntimeError, match="property 'Record Reader' could not be removed"):
+        _reconcile(module, "Lookup", {"Record Reader": None}, start=False)
+    assert nifi.writes() == [{"Record Reader": None}, {"Record Reader": "root-cs-1"}]
+
+
+def test_rollback_and_restart_failures_are_reported(fake_nipyapi, import_cd_module):
+    nifi = FakeNiFi(fake_nipyapi, processors=[_processor("Lookup", "proc-1", state="RUNNING")])
+
+    def write(live, properties):
+        if properties["csv"] is None:
+            raise RuntimeError("rollback boom")
+        live.component.config.properties["csv"] = properties["csv"]
+        live.component.config.descriptors["csv"] = _descriptor(identifies=False, dynamic=True)
+
+    nifi.on_write = write
+    real_schedule = nifi.schedule
+
+    def schedule(entity, scheduled, refresh=True, **kwargs):
+        if scheduled in (True, "RUNNING"):
+            raise RuntimeError("start boom")
+        return real_schedule(entity, scheduled, refresh=refresh)
+
+    fake_nipyapi.canvas.schedule_processor = schedule
+    module = _module(import_cd_module)
+
+    with pytest.raises(RuntimeError, match=r"does not identify a controller service.*restore failed for processor "
+                                           r"'Lookup'.*rollback boom.*restart failed for processor proc-1.*start boom"):
+        _reconcile(module, "Lookup", {"csv": "CSV Reader"})
+
+
+def test_only_processors_that_were_running_are_restarted(fake_nipyapi, import_cd_module):
+    nifi = FakeNiFi(fake_nipyapi, processors=[
+        _processor("Lookup", "proc-1", state="RUNNING"),
+        _processor("Paused", "proc-2", state="STOPPED"),
+        _processor("Off", "proc-3", state="DISABLED"),
+    ])
+
+    def write(live, properties):
+        live.component.config.properties.update({k: v for k, v in properties.items() if v is not None})
+        live.component.config.descriptors.setdefault("csv", _descriptor(identifies=False, dynamic=True))
+
+    nifi.on_write = write
+    module = _module(import_cd_module)
+
+    with pytest.raises(RuntimeError):
+        _reconcile(module, "Lookup", {"csv": "CSV Reader"})
+    assert {i: e.component.state for i, e in nifi.entities.items()} == {
+        "proc-1": "RUNNING", "proc-2": "STOPPED", "proc-3": "DISABLED"}
+
+
+def test_matching_binding_is_noop_and_second_run_after_repair_is_noop(fake_nipyapi, import_cd_module):
+    proc = _processor("Parse Records", "proc-1", properties={"Record Reader": "root-cs-old"},
+                      descriptors={"Record Reader": _descriptor()})
+    nifi = FakeNiFi(fake_nipyapi, processors=[proc])
+    module = _module(import_cd_module)
+
+    assert _reconcile(module, "Parse Records", {"Record Reader": "CSV Reader"}) is True
+    assert _reconcile(module, "Parse Records", {"Record Reader": "CSV Reader"}) is False
+    assert [c for c in nifi.calls if c[0] == "schedule_pg"] == [("schedule_pg", "flow-pg", False)]
+
+
+def test_binding_requires_explicit_start(fake_nipyapi, import_cd_module):
+    module = _module(import_cd_module)
+
+    with pytest.raises(RuntimeError, match="must explicitly set start"):
+        module.reconcile_service_bindings(
+            {"name": "Example Flow", "service_bindings": [{"target": "Lookup", "properties": {}}]},
+            ROOT_SERVICES, runtime_url="https://example.invalid/nifi-api", nifi_pat="token",
+        )
+
+
+@pytest.mark.parametrize(
+    ("live", "error"),
+    [([], "'CSV Reader' was not found on the runtime"),
+     ([_service("CSV Reader", "a", "root"), _service("CSV Reader", "b", "root")], "'CSV Reader' is ambiguous")],
+)
+def test_root_service_must_exist_once(fake_nipyapi, import_cd_module, live, error):
+    module = _module(import_cd_module, root_services=live)
+
+    with pytest.raises(RuntimeError, match=error):
+        module.build_root_pg_service_maps(ROOT_SERVICES)
+
+
+def test_describe_hides_unmanaged_service_ids(fake_nipyapi, import_cd_module):
+    FakeNiFi(fake_nipyapi, services=[_service(
+        "Lookup", "cs-1", properties={"Record Reader": "4f9b8f63-702a-4f8e-bc4d-cbd8b1f67cbb"},
+        descriptors={"Record Reader": _descriptor()}, validation_status="INVALID",
+        validation_errors=["Controller service is missing"])])
+    module = _module(import_cd_module, root_services=[])
+
+    described = module.describe_flow_service_bindings(
+        "flow-pg", "Example Flow", [{"target": "Lookup", "properties": {"Record Reader": "CSV Reader"}}], {})
+
+    assert described[0]["validation_status"] == "INVALID"
+    assert described[0]["properties"]["Record Reader"]["warning"] == "Unmanaged controller service reference"
+    assert "4f9b8f63" not in str(described)
 
 
 class _ApiException(Exception):
@@ -140,848 +420,17 @@ class _ApiException(Exception):
         self.body = body
 
 
-@pytest.mark.parametrize(
-    ("api_name", "method_name"),
-    [
-        ("ProcessorsApi", "totally_unknown_method"),
-        ("ControllerServicesApi", "totally_unknown_method"),
-        ("ProcessGroupsApi", "totally_unknown_method"),
-    ],
-)
-def test_fake_api_rejects_unexpected_method_names(fake_nipyapi, api_name, method_name):
-    api = getattr(fake_nipyapi.nifi, api_name)()
-    with pytest.raises(AssertionError, match=fr"Unexpected fake {api_name} method: {method_name}"):
-        getattr(api, method_name)
+def test_describe_fails_closed_and_sanitizes_api_errors(fake_nipyapi, import_cd_module):
+    FakeNiFi(fake_nipyapi, services=[_service("Lookup", "cs-1")])
 
+    def refuse(identifier, identifier_type="auto", **kwargs):
+        raise _ApiException(403, "Forbidden", headers={"Set-Cookie": "secret"}, body="stack trace")
 
-def test_reconcile_processor_binding_quiesces_once_and_updates_uuid(fake_nipyapi, import_cd_module):
-    quiesce_calls = []
-    runtime_state = {
-        "processor": _processor_entity(
-            name="Parse Records",
-            entity_id="proc-1",
-            parent_group_id="flow-pg",
-            properties={},
-            descriptors={"Record Reader": _descriptor()},
-        ),
-        "root_services": [_controller_service_entity("CSV Reader", "root-cs-1", "root")],
-    }
-
-    fake_nipyapi.api_methods["ProcessGroupsApi"]["get_processors"] = lambda **kwargs: types.SimpleNamespace(processors=[runtime_state["processor"]])
-    fake_nipyapi.api_methods["FlowApi"]["get_controller_services_from_group"] = lambda **kwargs: types.SimpleNamespace(controller_services=[])
-    fake_nipyapi.api_methods["ProcessGroupsApi"]["get_process_group"] = lambda **kwargs: _flow_pg()
-    fake_nipyapi.api_methods["ProcessorsApi"]["get_processor"] = lambda **kwargs: runtime_state["processor"]
-
-    update_calls = []
-
-    def update_processor(**kwargs):
-        update_calls.append(kwargs["body"].component.config.properties)
-        runtime_state["processor"] = _processor_entity(
-            name="Parse Records",
-            entity_id="proc-1",
-            parent_group_id="flow-pg",
-            properties={"Record Reader": "root-cs-1"},
-            descriptors={"Record Reader": _descriptor()},
-            revision_version=1,
-        )
-        return runtime_state["processor"]
-
-    fake_nipyapi.api_methods["ProcessorsApi"]["update_processor"] = update_processor
-    fake_nipyapi.canvas.schedule_process_group = lambda pg_id, running: quiesce_calls.append((pg_id, running))
-
-    module = _import_manage_service_bindings(
-        import_cd_module,
-        _manage_flows_module(),
-        types.SimpleNamespace(list_root_pg_controller_services=lambda: runtime_state["root_services"]),
-    )
-
-    changed = module.reconcile_service_bindings(
-        {
-            "name": "Example Flow",
-            "start": True,
-            "service_bindings": [{"target": "Parse Records", "properties": {"Record Reader": "CSV Reader"}}],
-        },
-        [{"name": "CSV Reader", "type": "org.apache.nifi.json.JsonTreeReader"}],
-        runtime_url="https://example.invalid/nifi-api",
-        nifi_pat="token",
-    )
-
-    assert changed is True
-    assert quiesce_calls == [("flow-pg", False)]
-    assert update_calls == [{"Record Reader": "root-cs-1"}]
-
-
-def test_running_processor_is_stopped_before_binding_update(fake_nipyapi, import_cd_module):
-    calls = []
-    runtime_state = {
-        "processor": _processor_entity(
-            name="Parse Records",
-            entity_id="proc-1",
-            parent_group_id="flow-pg",
-            properties={},
-            descriptors={"Record Reader": _descriptor()},
-            run_status="RUNNING",
-        )
-    }
-
-    def get_processor(**kwargs):
-        return runtime_state["processor"]
-
-    def update_run_status5(**kwargs):
-        calls.append("update_run_status5")
-        runtime_state["processor"] = _processor_entity(
-            name="Parse Records",
-            entity_id="proc-1",
-            parent_group_id="flow-pg",
-            properties={},
-            descriptors={"Record Reader": _descriptor()},
-            run_status="STOPPED",
-            revision_version=1,
-        )
-        return runtime_state["processor"]
-
-    def update_processor(**kwargs):
-        runtime_state["processor"] = _processor_entity(
-            name="Parse Records",
-            entity_id="proc-1",
-            parent_group_id="flow-pg",
-            properties={"Record Reader": "root-cs-1"},
-            descriptors={"Record Reader": _descriptor()},
-            run_status="STOPPED",
-            revision_version=2,
-        )
-        return runtime_state["processor"]
-
-    fake_nipyapi.api_methods["ProcessGroupsApi"]["get_processors"] = lambda **kwargs: types.SimpleNamespace(processors=[runtime_state["processor"]])
-    fake_nipyapi.api_methods["FlowApi"]["get_controller_services_from_group"] = lambda **kwargs: types.SimpleNamespace(controller_services=[])
-    fake_nipyapi.api_methods["ProcessGroupsApi"]["get_process_group"] = lambda **kwargs: _flow_pg()
-    fake_nipyapi.api_methods["ProcessorsApi"]["get_processor"] = get_processor
-    fake_nipyapi.api_methods["ProcessorsApi"]["update_run_status5"] = update_run_status5
-    fake_nipyapi.api_methods["ProcessorsApi"]["update_processor"] = update_processor
-
-    module = _import_manage_service_bindings(
-        import_cd_module,
-        _manage_flows_module(),
-        types.SimpleNamespace(list_root_pg_controller_services=lambda: [_controller_service_entity("CSV Reader", "root-cs-1", "root")]),
-    )
-
-    module.reconcile_service_bindings(
-        {
-            "name": "Example Flow",
-            "start": True,
-            "service_bindings": [{"target": "Parse Records", "properties": {"Record Reader": "CSV Reader"}}],
-        },
-        [{"name": "CSV Reader", "type": "org.apache.nifi.json.JsonTreeReader"}],
-        runtime_url="https://example.invalid/nifi-api",
-        nifi_pat="token",
-    )
-
-    assert calls == ["update_run_status5"]
-
-
-def test_enabled_controller_service_target_is_disabled_before_binding_update(fake_nipyapi, import_cd_module):
-    calls = []
-    runtime_state = {
-        "service": _controller_service_entity(
-            name="Lookup",
-            entity_id="cs-1",
-            parent_group_id="flow-pg",
-            properties={"Record Reader": "root-cs-old"},
-            descriptors={"Record Reader": _descriptor()},
-            state="ENABLED",
-        )
-    }
-
-    def get_controller_service(**kwargs):
-        return runtime_state["service"]
-
-    def update_run_status2(**kwargs):
-        calls.append("update_run_status2")
-        runtime_state["service"] = _controller_service_entity(
-            name="Lookup",
-            entity_id="cs-1",
-            parent_group_id="flow-pg",
-            properties={"Record Reader": "root-cs-old"},
-            descriptors={"Record Reader": _descriptor()},
-            state="DISABLED",
-            revision_version=1,
-        )
-        return runtime_state["service"]
-
-    def update_controller_service(**kwargs):
-        calls.append("update_controller_service")
-        runtime_state["service"] = _controller_service_entity(
-            name="Lookup",
-            entity_id="cs-1",
-            parent_group_id="flow-pg",
-            properties={"Record Reader": "root-cs-1"},
-            descriptors={"Record Reader": _descriptor()},
-            state="DISABLED",
-            revision_version=2,
-        )
-        return runtime_state["service"]
-
-    fake_nipyapi.api_methods["ProcessGroupsApi"]["get_processors"] = lambda **kwargs: types.SimpleNamespace(processors=[])
-    fake_nipyapi.api_methods["FlowApi"]["get_controller_services_from_group"] = lambda **kwargs: types.SimpleNamespace(controller_services=[runtime_state["service"]])
-    fake_nipyapi.api_methods["ProcessGroupsApi"]["get_process_group"] = lambda **kwargs: _flow_pg()
-    fake_nipyapi.api_methods["ControllerServicesApi"]["get_controller_service"] = get_controller_service
-    fake_nipyapi.api_methods["ControllerServicesApi"]["update_run_status2"] = update_run_status2
-    fake_nipyapi.api_methods["ControllerServicesApi"]["update_controller_service"] = update_controller_service
-
-    module = _import_manage_service_bindings(
-        import_cd_module,
-        _manage_flows_module(),
-        types.SimpleNamespace(list_root_pg_controller_services=lambda: [_controller_service_entity("CSV Reader", "root-cs-1", "root")]),
-    )
-
-    changed = module.reconcile_service_bindings(
-        {
-            "name": "Example Flow",
-            "start": False,
-            "service_bindings": [{"target": "Lookup", "properties": {"Record Reader": "CSV Reader"}}],
-        },
-        [{"name": "CSV Reader", "type": "org.apache.nifi.json.JsonTreeReader"}],
-        runtime_url="https://example.invalid/nifi-api",
-        nifi_pat="token",
-    )
-
-    assert changed is True
-    assert calls == ["update_run_status2", "update_controller_service"]
-
-
-def test_dynamic_probe_success_updates_binding(fake_nipyapi, import_cd_module):
-    state = {"phase": "initial"}
-    payloads = []
-
-    def current_processor():
-        if state["phase"] == "initial":
-            return _processor_entity("Lookup", "proc-1", "flow-pg", properties={}, descriptors={})
-        return _processor_entity(
-            "Lookup",
-            "proc-1",
-            "flow-pg",
-            properties={"csv": "root-cs-1"},
-            descriptors={"csv": _descriptor(dynamic=True)},
-            revision_version=1,
-        )
-
-    def update_processor(**kwargs):
-        payloads.append(kwargs["body"].component.config.properties)
-        state["phase"] = "probed"
-        return current_processor()
-
-    fake_nipyapi.api_methods["ProcessGroupsApi"]["get_processors"] = lambda **kwargs: types.SimpleNamespace(processors=[current_processor()])
-    fake_nipyapi.api_methods["FlowApi"]["get_controller_services_from_group"] = lambda **kwargs: types.SimpleNamespace(controller_services=[])
-    fake_nipyapi.api_methods["ProcessGroupsApi"]["get_process_group"] = lambda **kwargs: _flow_pg()
-    fake_nipyapi.api_methods["ProcessorsApi"]["get_processor"] = lambda **kwargs: current_processor()
-    fake_nipyapi.api_methods["ProcessorsApi"]["update_processor"] = update_processor
-
-    module = _import_manage_service_bindings(
-        import_cd_module,
-        _manage_flows_module(),
-        types.SimpleNamespace(list_root_pg_controller_services=lambda: [_controller_service_entity("CSV Reader", "root-cs-1", "root")]),
-    )
-
-    changed = module.reconcile_service_bindings(
-        {
-            "name": "Example Flow",
-            "start": True,
-            "service_bindings": [{"target": "Lookup", "properties": {"csv": "CSV Reader"}}],
-        },
-        [{"name": "CSV Reader", "type": "org.apache.nifi.json.JsonTreeReader"}],
-        runtime_url="https://example.invalid/nifi-api",
-        nifi_pat="token",
-    )
-
-    assert changed is True
-    assert payloads == [{"csv": "root-cs-1"}]
-
-
-def test_dynamic_probe_failure_rolls_back(fake_nipyapi, import_cd_module):
-    state = {"phase": "initial"}
-    update_payloads = []
-
-    def current_processor():
-        if state["phase"] == "initial":
-            return _processor_entity("Lookup", "proc-1", "flow-pg", properties={}, descriptors={})
-        if state["phase"] == "probed":
-            return _processor_entity(
-                "Lookup",
-                "proc-1",
-                "flow-pg",
-                properties={"csv": "root-cs-1"},
-                descriptors={"csv": _descriptor(identifies=False, dynamic=True)},
-                revision_version=1,
-            )
-        return _processor_entity("Lookup", "proc-1", "flow-pg", properties={}, descriptors={}, revision_version=2)
-
-    def update_processor(**kwargs):
-        update_payloads.append(kwargs["body"].component.config.properties)
-        state["phase"] = "rolled_back" if kwargs["body"].component.config.properties["csv"] is None else "probed"
-        return current_processor()
-
-    fake_nipyapi.api_methods["ProcessGroupsApi"]["get_processors"] = lambda **kwargs: types.SimpleNamespace(processors=[current_processor()])
-    fake_nipyapi.api_methods["FlowApi"]["get_controller_services_from_group"] = lambda **kwargs: types.SimpleNamespace(controller_services=[])
-    fake_nipyapi.api_methods["ProcessGroupsApi"]["get_process_group"] = lambda **kwargs: _flow_pg()
-    fake_nipyapi.api_methods["ProcessorsApi"]["get_processor"] = lambda **kwargs: current_processor()
-    fake_nipyapi.api_methods["ProcessorsApi"]["update_processor"] = update_processor
-
-    module = _import_manage_service_bindings(
-        import_cd_module,
-        _manage_flows_module(),
-        types.SimpleNamespace(list_root_pg_controller_services=lambda: [_controller_service_entity("CSV Reader", "root-cs-1", "root")]),
-    )
-
-    with pytest.raises(RuntimeError, match="original values and run state were restored"):
-        module.reconcile_service_bindings(
-            {
-                "name": "Example Flow",
-                "start": True,
-                "service_bindings": [{"target": "Lookup", "properties": {"csv": "CSV Reader"}}],
-            },
-            [{"name": "CSV Reader", "type": "org.apache.nifi.json.JsonTreeReader"}],
-            runtime_url="https://example.invalid/nifi-api",
-            nifi_pat="token",
-        )
-
-    assert update_payloads == [{"csv": "root-cs-1"}, {"csv": None}]
-
-
-def test_required_property_removal_fails_before_quiesce(fake_nipyapi, import_cd_module):
-    quiesce_calls = []
-    lookup_service = _controller_service_entity(
-        name="Lookup",
-        entity_id="cs-1",
-        parent_group_id="flow-pg",
-        properties={"Record Reader": "root-cs-1"},
-        descriptors={"Record Reader": _descriptor(required=True)},
-    )
-
-    fake_nipyapi.api_methods["ProcessGroupsApi"]["get_processors"] = lambda **kwargs: types.SimpleNamespace(processors=[])
-    fake_nipyapi.api_methods["FlowApi"]["get_controller_services_from_group"] = lambda **kwargs: types.SimpleNamespace(controller_services=[lookup_service])
-    fake_nipyapi.api_methods["ControllerServicesApi"]["get_controller_service"] = lambda **kwargs: lookup_service
-    fake_nipyapi.api_methods["ProcessGroupsApi"]["get_process_group"] = lambda **kwargs: _flow_pg()
-    fake_nipyapi.canvas.schedule_process_group = lambda pg_id, running: quiesce_calls.append((pg_id, running))
-
-    module = _import_manage_service_bindings(
-        import_cd_module,
-        _manage_flows_module(),
-        types.SimpleNamespace(list_root_pg_controller_services=lambda: [_controller_service_entity("CSV Reader", "root-cs-1", "root")]),
-    )
-
-    with pytest.raises(RuntimeError, match="required and cannot be removed"):
-        module.reconcile_service_bindings(
-            {
-                "name": "Example Flow",
-                "start": False,
-                "service_bindings": [{"target": "Lookup", "properties": {"Record Reader": None}}],
-            },
-            [{"name": "CSV Reader", "type": "org.apache.nifi.json.JsonTreeReader"}],
-            runtime_url="https://example.invalid/nifi-api",
-            nifi_pat="token",
-        )
-
-    assert quiesce_calls == []
-
-
-def test_unknown_root_pg_service_name_fails_before_mutation(fake_nipyapi, import_cd_module):
-    processor = _processor_entity("Parse Records", "proc-1", "flow-pg", descriptors={"Record Reader": _descriptor()})
-    fake_nipyapi.api_methods["ProcessGroupsApi"]["get_processors"] = lambda **kwargs: types.SimpleNamespace(processors=[processor])
-    fake_nipyapi.api_methods["FlowApi"]["get_controller_services_from_group"] = lambda **kwargs: types.SimpleNamespace(controller_services=[])
-    fake_nipyapi.api_methods["ProcessGroupsApi"]["get_process_group"] = lambda **kwargs: _flow_pg()
-    fake_nipyapi.api_methods["ProcessorsApi"]["get_processor"] = lambda **kwargs: processor
-
-    module = _import_manage_service_bindings(
-        import_cd_module,
-        _manage_flows_module(),
-        types.SimpleNamespace(list_root_pg_controller_services=lambda: [_controller_service_entity("CSV Reader", "root-cs-1", "root")]),
-    )
-
-    with pytest.raises(RuntimeError, match="references unknown root PG controller service 'Missing Reader'"):
-        module.reconcile_service_bindings(
-            {
-                "name": "Example Flow",
-                "start": True,
-                "service_bindings": [{"target": "Parse Records", "properties": {"Record Reader": "Missing Reader"}}],
-            },
-            [{"name": "CSV Reader", "type": "org.apache.nifi.json.JsonTreeReader"}],
-            runtime_url="https://example.invalid/nifi-api",
-            nifi_pat="token",
-        )
-
-
-def test_non_controller_service_descriptor_is_rejected(fake_nipyapi, import_cd_module):
-    processor = _processor_entity("Lookup", "proc-1", "flow-pg", descriptors={"csv": _descriptor(identifies=False)})
-    fake_nipyapi.api_methods["ProcessGroupsApi"]["get_processors"] = lambda **kwargs: types.SimpleNamespace(processors=[processor])
-    fake_nipyapi.api_methods["FlowApi"]["get_controller_services_from_group"] = lambda **kwargs: types.SimpleNamespace(controller_services=[])
-    fake_nipyapi.api_methods["ProcessGroupsApi"]["get_process_group"] = lambda **kwargs: _flow_pg()
-    fake_nipyapi.api_methods["ProcessorsApi"]["get_processor"] = lambda **kwargs: processor
-
-    module = _import_manage_service_bindings(
-        import_cd_module,
-        _manage_flows_module(),
-        types.SimpleNamespace(list_root_pg_controller_services=lambda: [_controller_service_entity("CSV Reader", "root-cs-1", "root")]),
-    )
-
-    with pytest.raises(RuntimeError, match="does not identify a controller service"):
-        module.reconcile_service_bindings(
-            {
-                "name": "Example Flow",
-                "start": False,
-                "service_bindings": [{"target": "Lookup", "properties": {"csv": "CSV Reader"}}],
-            },
-            [{"name": "CSV Reader", "type": "org.apache.nifi.json.JsonTreeReader"}],
-            runtime_url="https://example.invalid/nifi-api",
-            nifi_pat="token",
-        )
-
-
-def test_sensitive_descriptor_is_rejected(fake_nipyapi, import_cd_module):
-    processor = _processor_entity("Lookup", "proc-1", "flow-pg", descriptors={"csv": _descriptor(sensitive=True)})
-    fake_nipyapi.api_methods["ProcessGroupsApi"]["get_processors"] = lambda **kwargs: types.SimpleNamespace(processors=[processor])
-    fake_nipyapi.api_methods["FlowApi"]["get_controller_services_from_group"] = lambda **kwargs: types.SimpleNamespace(controller_services=[])
-    fake_nipyapi.api_methods["ProcessGroupsApi"]["get_process_group"] = lambda **kwargs: _flow_pg()
-    fake_nipyapi.api_methods["ProcessorsApi"]["get_processor"] = lambda **kwargs: processor
-
-    module = _import_manage_service_bindings(
-        import_cd_module,
-        _manage_flows_module(),
-        types.SimpleNamespace(list_root_pg_controller_services=lambda: [_controller_service_entity("CSV Reader", "root-cs-1", "root")]),
-    )
-
-    with pytest.raises(RuntimeError, match="is sensitive and cannot be managed via service_bindings"):
-        module.reconcile_service_bindings(
-            {
-                "name": "Example Flow",
-                "start": False,
-                "service_bindings": [{"target": "Lookup", "properties": {"csv": "CSV Reader"}}],
-            },
-            [{"name": "CSV Reader", "type": "org.apache.nifi.json.JsonTreeReader"}],
-            runtime_url="https://example.invalid/nifi-api",
-            nifi_pat="token",
-        )
-
-
-def test_ambiguous_target_is_rejected_with_paths(fake_nipyapi, import_cd_module):
-    proc = _processor_entity("Lookup", "proc-1", "child-a", descriptors={"csv": _descriptor()})
-    cs = _controller_service_entity("Lookup", "cs-1", "child-b", descriptors={"csv": _descriptor()})
-    group_map = {
-        "child-a": _pg_entity("Nested A", "child-a", "flow-pg"),
-        "child-b": _pg_entity("Nested B", "child-b", "flow-pg"),
-        "flow-pg": _flow_pg(),
-    }
-    fake_nipyapi.api_methods["ProcessGroupsApi"]["get_processors"] = lambda **kwargs: types.SimpleNamespace(processors=[proc])
-    fake_nipyapi.api_methods["FlowApi"]["get_controller_services_from_group"] = lambda **kwargs: types.SimpleNamespace(controller_services=[cs])
-    fake_nipyapi.api_methods["ProcessGroupsApi"]["get_process_group"] = lambda **kwargs: group_map[kwargs["id"]]
-    fake_nipyapi.api_methods["ProcessorsApi"]["get_processor"] = lambda **kwargs: proc
-
-    module = _import_manage_service_bindings(
-        import_cd_module,
-        _manage_flows_module(),
-        types.SimpleNamespace(list_root_pg_controller_services=lambda: [_controller_service_entity("CSV Reader", "root-cs-1", "root")]),
-    )
-
-    with pytest.raises(RuntimeError, match=r"Service binding target 'Lookup' is ambiguous: processor at Example Flow/Nested A, controller_service at Example Flow/Nested B"):
-        module.reconcile_service_bindings(
-            {
-                "name": "Example Flow",
-                "start": True,
-                "service_bindings": [{"target": "Lookup", "properties": {"csv": "CSV Reader"}}],
-            },
-            [{"name": "CSV Reader", "type": "org.apache.nifi.json.JsonTreeReader"}],
-            runtime_url="https://example.invalid/nifi-api",
-            nifi_pat="token",
-        )
-
-
-def test_discover_targets_excludes_ancestor_groups(fake_nipyapi, import_cd_module):
-    descendant = _controller_service_entity("Lookup", "cs-1", "flow-pg", descriptors={"csv": _descriptor()})
-    ancestor = _controller_service_entity("Lookup", "cs-root", "root", descriptors={"csv": _descriptor()})
-
-    def get_controller_services_from_group(**kwargs):
-        assert kwargs["include_ancestor_groups"] is False
-        assert kwargs["include_descendant_groups"] is True
-        services = [descendant]
-        if kwargs["include_ancestor_groups"]:
-            services.append(ancestor)
-        return types.SimpleNamespace(controller_services=services)
-
-    fake_nipyapi.api_methods["ProcessGroupsApi"]["get_processors"] = lambda **kwargs: types.SimpleNamespace(processors=[])
-    fake_nipyapi.api_methods["FlowApi"]["get_controller_services_from_group"] = get_controller_services_from_group
-    fake_nipyapi.api_methods["ProcessGroupsApi"]["get_process_group"] = lambda **kwargs: _flow_pg()
-
-    module = _import_manage_service_bindings(
-        import_cd_module,
-        _manage_flows_module(),
-        types.SimpleNamespace(list_root_pg_controller_services=lambda: []),
-    )
-
-    candidates = module.discover_service_binding_targets("flow-pg", "Example Flow")
-
-    assert [candidate["id"] for candidate in candidates] == ["cs-1"]
-
-
-def test_flow_process_group_resolution_is_case_insensitive_and_rejects_duplicates(fake_nipyapi, import_cd_module):
-    module = _import_manage_service_bindings(
-        import_cd_module,
-        _manage_flows_module(flow_pgs=[_flow_pg("Example Flow"), _flow_pg("example flow")]),
-        types.SimpleNamespace(list_root_pg_controller_services=lambda: []),
-    )
-
-    with pytest.raises(RuntimeError, match="Flow process group 'EXAMPLE FLOW' is ambiguous"):
-        module.resolve_flow_process_group("EXAMPLE FLOW")
-
-
-def test_validation_timeout_fails_and_restores_original_values(fake_nipyapi, import_cd_module, monkeypatch):
-    now = {"value": 0}
-    payloads = []
-    state = {"updated": False}
-
-    def fake_time():
-        return now["value"]
-
-    def fake_sleep(seconds):
-        now["value"] += seconds
-
-    def current_processor():
-        if state["updated"]:
-            return _processor_entity(
-                "Lookup",
-                "proc-1",
-                "flow-pg",
-                properties={"csv": "root-cs-1"},
-                descriptors={"csv": _descriptor(dynamic=True)},
-                validation_status="",
-                validation_errors=[],
-                revision_version=1,
-            )
-        return _processor_entity("Lookup", "proc-1", "flow-pg", properties={}, descriptors={})
-
-    def update_processor(**kwargs):
-        payloads.append(kwargs["body"].component.config.properties)
-        state["updated"] = kwargs["body"].component.config.properties["csv"] is not None
-        return current_processor()
-
-    fake_nipyapi.api_methods["ProcessGroupsApi"]["get_processors"] = lambda **kwargs: types.SimpleNamespace(processors=[current_processor()])
-    fake_nipyapi.api_methods["FlowApi"]["get_controller_services_from_group"] = lambda **kwargs: types.SimpleNamespace(controller_services=[])
-    fake_nipyapi.api_methods["ProcessGroupsApi"]["get_process_group"] = lambda **kwargs: _flow_pg()
-    fake_nipyapi.api_methods["ProcessorsApi"]["get_processor"] = lambda **kwargs: current_processor()
-    fake_nipyapi.api_methods["ProcessorsApi"]["update_processor"] = update_processor
-
-    module = _import_manage_service_bindings(
-        import_cd_module,
-        _manage_flows_module(),
-        types.SimpleNamespace(list_root_pg_controller_services=lambda: [_controller_service_entity("CSV Reader", "root-cs-1", "root")]),
-    )
-    monkeypatch.setattr(module.time, "time", fake_time)
-    monkeypatch.setattr(module.time, "sleep", fake_sleep)
-
-    with pytest.raises(RuntimeError, match="did not reach VALID within 30s"):
-        module.reconcile_service_bindings(
-            {
-                "name": "Example Flow",
-                "start": True,
-                "service_bindings": [{"target": "Lookup", "properties": {"csv": "CSV Reader"}}],
-            },
-            [{"name": "CSV Reader", "type": "org.apache.nifi.json.JsonTreeReader"}],
-            runtime_url="https://example.invalid/nifi-api",
-            nifi_pat="token",
-        )
-
-    assert payloads == [{"csv": "root-cs-1"}, {"csv": None}]
-
-
-def test_explicit_null_post_write_refusal_restores_original_values(fake_nipyapi, import_cd_module):
-    payloads = []
-    state = {"removed": False}
-
-    def current_processor():
-        if state["removed"]:
-            return _processor_entity(
-                "Lookup",
-                "proc-1",
-                "flow-pg",
-                properties={"Record Reader": "root-cs-1"},
-                descriptors={"Record Reader": _descriptor(dynamic=True)},
-                revision_version=1,
-            )
-        return _processor_entity(
-            "Lookup",
-            "proc-1",
-            "flow-pg",
-            properties={"Record Reader": "root-cs-1"},
-            descriptors={"Record Reader": _descriptor(dynamic=True)},
-        )
-
-    def update_processor(**kwargs):
-        payloads.append(kwargs["body"].component.config.properties)
-        requested = kwargs["body"].component.config.properties["Record Reader"]
-        if requested is None:
-            state["removed"] = True
-        else:
-            state["removed"] = False
-        return current_processor()
-
-    fake_nipyapi.api_methods["ProcessGroupsApi"]["get_processors"] = lambda **kwargs: types.SimpleNamespace(processors=[current_processor()])
-    fake_nipyapi.api_methods["FlowApi"]["get_controller_services_from_group"] = lambda **kwargs: types.SimpleNamespace(controller_services=[])
-    fake_nipyapi.api_methods["ProcessGroupsApi"]["get_process_group"] = lambda **kwargs: _flow_pg()
-    fake_nipyapi.api_methods["ProcessorsApi"]["get_processor"] = lambda **kwargs: current_processor()
-    fake_nipyapi.api_methods["ProcessorsApi"]["update_processor"] = update_processor
-
-    module = _import_manage_service_bindings(
-        import_cd_module,
-        _manage_flows_module(),
-        types.SimpleNamespace(list_root_pg_controller_services=lambda: [_controller_service_entity("CSV Reader", "root-cs-1", "root")]),
-    )
-
-    with pytest.raises(RuntimeError, match="property 'Record Reader' could not be removed"):
-        module.reconcile_service_bindings(
-            {
-                "name": "Example Flow",
-                "start": False,
-                "service_bindings": [{"target": "Lookup", "properties": {"Record Reader": None}}],
-            },
-            [{"name": "CSV Reader", "type": "org.apache.nifi.json.JsonTreeReader"}],
-            runtime_url="https://example.invalid/nifi-api",
-            nifi_pat="token",
-        )
-
-    assert payloads == [{"Record Reader": None}, {"Record Reader": "root-cs-1"}]
-
-
-def test_rollback_and_flow_restoration_failures_are_reported(fake_nipyapi, import_cd_module):
-    start_calls = []
-    state = {"phase": "running"}
-
-    def current_processor():
-        if state["phase"] == "running":
-            return _processor_entity(
-                "Lookup",
-                "proc-1",
-                "flow-pg",
-                properties={},
-                descriptors={},
-                run_status="RUNNING",
-            )
-        if state["phase"] == "stopped":
-            return _processor_entity(
-                "Lookup",
-                "proc-1",
-                "flow-pg",
-                properties={},
-                descriptors={},
-                run_status="STOPPED",
-                revision_version=1,
-            )
-        return _processor_entity(
-            "Lookup",
-            "proc-1",
-            "flow-pg",
-            properties={"csv": "root-cs-1"},
-            descriptors={"csv": _descriptor(identifies=False, dynamic=True)},
-            run_status="STOPPED",
-            revision_version=2,
-        )
-
-    def update_run_status4(**kwargs):
-        state["phase"] = "stopped"
-        return current_processor()
-
-    def update_processor(**kwargs):
-        if kwargs["body"].component.config.properties["csv"] is None:
-            raise RuntimeError("rollback boom")
-        state["phase"] = "bad-write"
-        return current_processor()
-
-    def schedule_process_group(pg_id, running):
-        if not running:
-            state["phase"] = "stopped"
-
-    fake_nipyapi.api_methods["ProcessGroupsApi"]["get_processors"] = lambda **kwargs: types.SimpleNamespace(processors=[current_processor()])
-    fake_nipyapi.api_methods["FlowApi"]["get_controller_services_from_group"] = lambda **kwargs: types.SimpleNamespace(controller_services=[])
-    fake_nipyapi.api_methods["ProcessGroupsApi"]["get_process_group"] = lambda **kwargs: _flow_pg(running=state["phase"] == "running") if kwargs["id"] == "flow-pg" else _flow_pg(running=True)
-    fake_nipyapi.api_methods["ProcessorsApi"]["get_processor"] = lambda **kwargs: current_processor()
-    fake_nipyapi.api_methods["ProcessorsApi"]["update_run_status4"] = update_run_status4
-    fake_nipyapi.api_methods["ProcessorsApi"]["update_processor"] = update_processor
-    fake_nipyapi.canvas.schedule_process_group = schedule_process_group
-
-    module = _import_manage_service_bindings(
-        import_cd_module,
-        _manage_flows_module(start_calls=start_calls, start_error=RuntimeError("start boom"), flow_pgs=[_flow_pg(running=True)]),
-        types.SimpleNamespace(list_root_pg_controller_services=lambda: [_controller_service_entity("CSV Reader", "root-cs-1", "root")]),
-    )
-
-    with pytest.raises(RuntimeError, match=r"does not identify a controller service.*current entry restore failed: rollback boom.*flow restoration failed: start boom"):
-        module.reconcile_service_bindings(
-            {
-                "name": "Example Flow",
-                "start": True,
-                "service_bindings": [{"target": "Lookup", "properties": {"csv": "CSV Reader"}}],
-            },
-            [{"name": "CSV Reader", "type": "org.apache.nifi.json.JsonTreeReader"}],
-            runtime_url="https://example.invalid/nifi-api",
-            nifi_pat="token",
-        )
-
-    assert start_calls == [("flow-pg", "Example Flow")]
-
-
-def test_out_of_band_repair_then_noop(fake_nipyapi, import_cd_module):
-    quiesce_calls = []
-    runtime_state = {
-        "processor": _processor_entity(
-            "Parse Records",
-            "proc-1",
-            "flow-pg",
-            properties={"Record Reader": "root-cs-old"},
-            descriptors={"Record Reader": _descriptor()},
-        )
-    }
-
-    def update_processor(**kwargs):
-        runtime_state["processor"] = _processor_entity(
-            "Parse Records",
-            "proc-1",
-            "flow-pg",
-            properties={"Record Reader": "root-cs-1"},
-            descriptors={"Record Reader": _descriptor()},
-            revision_version=1,
-        )
-        return runtime_state["processor"]
-
-    fake_nipyapi.api_methods["ProcessGroupsApi"]["get_processors"] = lambda **kwargs: types.SimpleNamespace(processors=[runtime_state["processor"]])
-    fake_nipyapi.api_methods["FlowApi"]["get_controller_services_from_group"] = lambda **kwargs: types.SimpleNamespace(controller_services=[])
-    fake_nipyapi.api_methods["ProcessGroupsApi"]["get_process_group"] = lambda **kwargs: _flow_pg()
-    fake_nipyapi.api_methods["ProcessorsApi"]["get_processor"] = lambda **kwargs: runtime_state["processor"]
-    fake_nipyapi.api_methods["ProcessorsApi"]["update_processor"] = update_processor
-    fake_nipyapi.canvas.schedule_process_group = lambda pg_id, running: quiesce_calls.append((pg_id, running))
-
-    module = _import_manage_service_bindings(
-        import_cd_module,
-        _manage_flows_module(),
-        types.SimpleNamespace(list_root_pg_controller_services=lambda: [_controller_service_entity("CSV Reader", "root-cs-1", "root")]),
-    )
-
-    changed = module.reconcile_service_bindings(
-        {
-            "name": "Example Flow",
-            "start": True,
-            "service_bindings": [{"target": "Parse Records", "properties": {"Record Reader": "CSV Reader"}}],
-        },
-        [{"name": "CSV Reader", "type": "org.apache.nifi.json.JsonTreeReader"}],
-        runtime_url="https://example.invalid/nifi-api",
-        nifi_pat="token",
-    )
-    unchanged = module.reconcile_service_bindings(
-        {
-            "name": "Example Flow",
-            "start": True,
-            "service_bindings": [{"target": "Parse Records", "properties": {"Record Reader": "CSV Reader"}}],
-        },
-        [{"name": "CSV Reader", "type": "org.apache.nifi.json.JsonTreeReader"}],
-        runtime_url="https://example.invalid/nifi-api",
-        nifi_pat="token",
-    )
-
-    assert changed is True
-    assert unchanged is False
-    assert quiesce_calls == [("flow-pg", False)]
-
-
-def test_reconcile_is_noop_when_binding_matches_live_state(fake_nipyapi, import_cd_module):
-    processor = _processor_entity(
-        name="Parse Records",
-        entity_id="proc-1",
-        parent_group_id="flow-pg",
-        properties={"Record Reader": "root-cs-1"},
-        descriptors={"Record Reader": _descriptor()},
-    )
-
-    fake_nipyapi.api_methods["ProcessGroupsApi"]["get_processors"] = lambda **kwargs: types.SimpleNamespace(processors=[processor])
-    fake_nipyapi.api_methods["FlowApi"]["get_controller_services_from_group"] = lambda **kwargs: types.SimpleNamespace(controller_services=[])
-    fake_nipyapi.api_methods["ProcessGroupsApi"]["get_process_group"] = lambda **kwargs: _flow_pg()
-    fake_nipyapi.api_methods["ProcessorsApi"]["get_processor"] = lambda **kwargs: processor
-
-    module = _import_manage_service_bindings(
-        import_cd_module,
-        _manage_flows_module(),
-        types.SimpleNamespace(list_root_pg_controller_services=lambda: [_controller_service_entity("CSV Reader", "root-cs-1", "root")]),
-    )
-
-    changed = module.reconcile_service_bindings(
-        {
-            "name": "Example Flow",
-            "start": True,
-            "service_bindings": [{"target": "Parse Records", "properties": {"Record Reader": "CSV Reader"}}],
-        },
-        [{"name": "CSV Reader", "type": "org.apache.nifi.json.JsonTreeReader"}],
-        runtime_url="https://example.invalid/nifi-api",
-        nifi_pat="token",
-    )
-
-    assert changed is False
-
-
-def test_describe_flow_service_bindings_hides_unmanaged_uuid(fake_nipyapi, import_cd_module):
-    lookup_service = _controller_service_entity(
-        name="Lookup",
-        entity_id="cs-1",
-        parent_group_id="flow-pg",
-        properties={"Record Reader": "4f9b8f63-702a-4f8e-bc4d-cbd8b1f67cbb"},
-        descriptors={"Record Reader": _descriptor()},
-        validation_status="INVALID",
-        validation_errors=["Controller service is missing"],
-    )
-    fake_nipyapi.api_methods["ProcessGroupsApi"]["get_processors"] = lambda **kwargs: types.SimpleNamespace(processors=[])
-    fake_nipyapi.api_methods["FlowApi"]["get_controller_services_from_group"] = lambda **kwargs: types.SimpleNamespace(controller_services=[lookup_service])
-    fake_nipyapi.api_methods["ControllerServicesApi"]["get_controller_service"] = lambda **kwargs: lookup_service
-    fake_nipyapi.api_methods["ProcessGroupsApi"]["get_process_group"] = lambda **kwargs: _flow_pg()
-
-    module = _import_manage_service_bindings(
-        import_cd_module,
-        _manage_flows_module(),
-        types.SimpleNamespace(list_root_pg_controller_services=lambda: []),
-    )
+    fake_nipyapi.canvas.get_controller = refuse
+    module = _module(import_cd_module, root_services=[])
 
     described = module.describe_flow_service_bindings(
-        "flow-pg",
-        "Example Flow",
-        [{"target": "Lookup", "properties": {"Record Reader": "CSV Reader"}}],
-        {},
-    )
-
-    assert described[0]["validation_status"] == "INVALID"
-    assert described[0]["properties"]["Record Reader"]["warning"] == "Unmanaged controller service reference"
-    assert "4f9b8f63" not in str(described)
-
-
-def test_describe_flow_service_bindings_fails_closed_and_sanitizes_api_errors(fake_nipyapi, import_cd_module):
-    lookup_service = _controller_service_entity(
-        name="Lookup",
-        entity_id="cs-1",
-        parent_group_id="flow-pg",
-        properties={"Record Reader": "root-cs-1"},
-        descriptors={"Record Reader": _descriptor()},
-    )
-    fake_nipyapi.api_methods["ProcessGroupsApi"]["get_processors"] = lambda **kwargs: types.SimpleNamespace(processors=[])
-    fake_nipyapi.api_methods["FlowApi"]["get_controller_services_from_group"] = lambda **kwargs: types.SimpleNamespace(controller_services=[lookup_service])
-    fake_nipyapi.api_methods["ControllerServicesApi"]["get_controller_service"] = lambda **kwargs: (_ for _ in ()).throw(
-        _ApiException(403, "Forbidden", headers={"Set-Cookie": "secret"}, body="stack trace")
-    )
-    fake_nipyapi.api_methods["ProcessGroupsApi"]["get_process_group"] = lambda **kwargs: _flow_pg()
-
-    module = _import_manage_service_bindings(
-        import_cd_module,
-        _manage_flows_module(),
-        types.SimpleNamespace(list_root_pg_controller_services=lambda: []),
-    )
-
-    described = module.describe_flow_service_bindings(
-        "flow-pg",
-        "Example Flow",
-        [{"target": "Lookup", "properties": {"Record Reader": "CSV Reader"}}],
-        {},
-    )
+        "flow-pg", "Example Flow", [{"target": "Lookup", "properties": {"Record Reader": "CSV Reader"}}], {})
 
     assert described[0]["state"] == "unknown"
     assert described[0]["issues"] == ["HTTP 403 Forbidden"]

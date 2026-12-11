@@ -208,10 +208,11 @@ def test_controller_service_missing_secret_fails_before_nifi_calls(fake_nipyapi,
     })
 
     with pytest.raises(RuntimeError, match="Secret 'MISSING' not found"):
-        module.reconcile_root_pg_controller_services(
+        module.reconcile_controller_services(
             [{"name": "SQL Pool", "type": "org.apache.nifi.dbcp.DBCPConnectionPool", "properties": {"Password": "${{ secrets.MISSING }}"}}],
             runtime_url="https://example.invalid/nifi-api",
             nifi_pat="token",
+            root_pg=True,
         )
 
 
@@ -224,16 +225,18 @@ def test_root_pg_controller_service_resolves_secret_before_ensure(fake_nipyapi, 
         return _controller_service(name, state="ENABLED", entity_id="root-cs-id")
 
     fake_nipyapi.canvas.ensure_controller = ensure_controller
+    fake_nipyapi.canvas.get_root_pg_id = lambda: "root"
     fake_nipyapi.canvas.get_process_group = lambda *args, **kwargs: types.SimpleNamespace(id="root")
     monkeypatch.setenv("GH_SECRETS_JSON", '{"DATABASE_PASSWORD":"resolved-password"}')
     module = import_cd_module("manage_controller_services", {
         "manage_flows": types.SimpleNamespace(configure_nifi=lambda *args, **kwargs: None),
     })
 
-    module.reconcile_root_pg_controller_services(
+    module.reconcile_controller_services(
         [{"name": "SQL Pool", "type": "org.apache.nifi.dbcp.DBCPConnectionPool", "properties": {"Password": "${{ secrets.DATABASE_PASSWORD }}"}}],
         runtime_url="https://example.invalid/nifi-api",
         nifi_pat="token",
+        root_pg=True,
     )
 
     assert captured["properties"] == {"Password": "resolved-password"}

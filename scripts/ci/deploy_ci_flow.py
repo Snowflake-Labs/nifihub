@@ -28,7 +28,6 @@ Usage:
         --output-file /tmp/pg_id.txt
 """
 import argparse
-import json
 import os
 import re
 import sys
@@ -41,7 +40,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "cd"))
 import nipyapi
 import yaml
 
-from manage_flows import configure_nifi, find_flow_pg_by_name, start_flow, get_root_pg_id
+from manage_flows import configure_nifi, start_flow
 from manage_parameters import reconcile_flow_parameter_state, resolve_value
 from manage_parameter_providers import reconcile_parameter_providers, fetch_auto_provisioned_provider
 
@@ -129,23 +128,6 @@ def upload_nars(nar_urls):
             os.unlink(local_path)
 
 
-def upload_flow(flow_path):
-    with open(flow_path, "r") as f:
-        flow_def = json.load(f)
-    group_name = flow_def.get("flowContents", {}).get("name", os.path.basename(flow_path))
-    print(f"[ci-deploy] Flow name: {group_name}", file=sys.stderr)
-
-    root_pg_id = get_root_pg_id()
-
-    result = nipyapi.versioning.import_process_group_definition(
-        root_pg_id, file_path=flow_path, identifier_type="id"
-    )
-
-    pg_id = result.id
-    print(f"[ci-deploy] Uploaded PG: {pg_id}", file=sys.stderr)
-    return pg_id, group_name
-
-
 def deploy(flow_path, config_path, runtime_url, pat):
     with open(config_path) as f:
         config = yaml.safe_load(f)
@@ -165,7 +147,9 @@ def deploy(flow_path, config_path, runtime_url, pat):
     nar_urls = config.get("nars", [])
     upload_nars(nar_urls)
 
-    pg_id, group_name = upload_flow(flow_path)
+    imported = nipyapi.ci.import_flow_definition(file_path=flow_path)
+    pg_id, group_name = imported["process_group_id"], imported["process_group_name"]
+    print(f"[ci-deploy] Uploaded '{group_name}': {pg_id}", file=sys.stderr)
 
     providers = config.get("parameter_providers", [])
     provider_context_names = []

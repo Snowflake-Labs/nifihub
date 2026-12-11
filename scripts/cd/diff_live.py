@@ -27,9 +27,10 @@ from manage_parameters import resolve_value
 _SECRET_RE = re.compile(r'^\$\{\{\s*secrets\.')
 _UUID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', re.IGNORECASE)
 
-_AUTO_PROVISIONED_CS = {"OPENFLOW - SNOWFLAKE CONNECTION SERVICE"}
-_AUTO_PROVISIONED_PP = {"OPENFLOW - SNOWFLAKE PARAMETER PROVIDER"}
-_AUTO_PROVISIONED_REG = {"CONNECTORFLOWREGISTRYCLIENT"}
+# Objects Openflow provisions on every runtime, by their exact names; never planned for removal.
+_AUTO_PROVISIONED_CS = {"Openflow - Snowflake Connection Service"}
+_AUTO_PROVISIONED_PP = {"Openflow - Snowflake Parameter Provider"}
+_AUTO_PROVISIONED_REG = {"ConnectorFlowRegistryClient"}
 
 def _norm(val):
     if val is None:
@@ -70,8 +71,8 @@ def diff_network_rules(live_rules, desired_rules):
 
 
 def diff_nifi_controller_services(live_cs, desired_cs):
-    live_idx = {cs["name"].upper(): cs for cs in (live_cs or [])}
-    desired_idx = {cs["name"].upper(): cs for cs in (desired_cs or [])}
+    live_idx = {cs["name"]: cs for cs in (live_cs or [])}
+    desired_idx = {cs["name"]: cs for cs in (desired_cs or [])}
 
     created = [v for k, v in desired_idx.items() if k not in live_idx]
     deleted = [v for k, v in live_idx.items() if k not in desired_idx and k not in _AUTO_PROVISIONED_CS]
@@ -105,8 +106,8 @@ def diff_nifi_controller_services(live_cs, desired_cs):
 
 def diff_nifi_root_pg_controller_services(live_cs, desired_cs):
     """Diff root process group-scoped controller services (no auto-provisioned exclusions)."""
-    live_idx = {cs["name"].upper(): cs for cs in (live_cs or [])}
-    desired_idx = {cs["name"].upper(): cs for cs in (desired_cs or [])}
+    live_idx = {cs["name"]: cs for cs in (live_cs or [])}
+    desired_idx = {cs["name"]: cs for cs in (desired_cs or [])}
 
     created = [v for k, v in desired_idx.items() if k not in live_idx]
     deleted = [v for k, v in live_idx.items() if k not in desired_idx]
@@ -139,8 +140,8 @@ def diff_nifi_root_pg_controller_services(live_cs, desired_cs):
 
 
 def diff_nifi_parameter_providers(live_pp, desired_pp):
-    live_idx = {pp["name"].upper(): pp for pp in (live_pp or [])}
-    desired_idx = {pp["name"].upper(): pp for pp in (desired_pp or [])}
+    live_idx = {pp["name"]: pp for pp in (live_pp or [])}
+    desired_idx = {pp["name"]: pp for pp in (desired_pp or [])}
 
     created = [v for k, v in desired_idx.items() if k not in live_idx]
     deleted = [v for k, v in live_idx.items() if k not in desired_idx and k not in _AUTO_PROVISIONED_PP]
@@ -173,8 +174,8 @@ def diff_nifi_parameter_providers(live_pp, desired_pp):
 
 
 def diff_nifi_registries(live_regs, desired_regs):
-    live_idx = {r["name"].upper(): r for r in (live_regs or [])}
-    desired_idx = {r["name"].upper(): r for r in (desired_regs or [])}
+    live_idx = {r["name"]: r for r in (live_regs or [])}
+    desired_idx = {r["name"]: r for r in (desired_regs or [])}
 
     created = [v for k, v in desired_idx.items() if k not in live_idx]
     deleted = [v for k, v in live_idx.items() if k not in desired_idx and k not in _AUTO_PROVISIONED_REG]
@@ -205,8 +206,8 @@ def diff_nifi_registries(live_regs, desired_regs):
 
 
 def diff_nifi_flows(live_flows, desired_flows):
-    live_idx = {f["name"].upper(): f for f in (live_flows or [])}
-    desired_idx = {f["name"].upper(): f for f in (desired_flows or [])}
+    live_idx = {f["name"]: f for f in (live_flows or [])}
+    desired_idx = {f["name"]: f for f in (desired_flows or [])}
 
     created = [v for k, v in desired_idx.items() if k not in live_idx]
     deleted = [v for k, v in live_idx.items() if k not in desired_idx]
@@ -241,7 +242,7 @@ def diff_nifi_flows(live_flows, desired_flows):
 
 
 def diff_nifi_service_bindings(live_flows, desired_flows):
-    live_idx = {f["name"].upper(): f for f in (live_flows or [])}
+    live_idx = {f["name"]: f for f in (live_flows or [])}
     created = []
     modified = []
     deleted = []
@@ -254,7 +255,7 @@ def diff_nifi_service_bindings(live_flows, desired_flows):
         if not desired_bindings:
             continue
 
-        live_flow = live_idx.get(desired_flow["name"].upper(), {})
+        live_flow = live_idx.get(desired_flow["name"], {})
         live_bindings = {
             binding.get("target"): binding
             for binding in live_flow.get("service_bindings", [])

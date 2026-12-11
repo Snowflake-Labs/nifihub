@@ -126,10 +126,13 @@ def test_delete_flows_wraps_configure_nifi_errors(import_cd_module, fake_nipyapi
     assert "sensitive body" not in message
 
 
+def _root_flow(*process_groups):
+    return types.SimpleNamespace(
+        process_group_flow=types.SimpleNamespace(flow=types.SimpleNamespace(process_groups=list(process_groups))))
+
+
 def test_delete_flows_wraps_lookup_errors(import_cd_module, fake_nipyapi):
-    fake_nipyapi.api_methods["ProcessGroupsApi"]["get_process_groups"] = (
-        lambda *args, **kwargs: (_ for _ in ()).throw(_HeaderBodyOnlyError())
-    )
+    fake_nipyapi.canvas.get_flow = lambda pg_id="root": (_ for _ in ()).throw(_HeaderBodyOnlyError())
     module = _load_manage_flows(import_cd_module, fake_nipyapi)
 
     with pytest.raises(RuntimeError, match="Failed to locate process group 'Flow' for delete") as raised:
@@ -146,7 +149,7 @@ def test_delete_flows_wraps_lookup_errors(import_cd_module, fake_nipyapi):
     assert "sensitive body" not in message
 
 
-def test_delete_flow_wraps_refusal_without_leaking_response_details(import_cd_module, fake_nipyapi):
+def test_delete_flows_wraps_refusal_without_leaking_response_details(import_cd_module, fake_nipyapi):
     class ApiError(Exception):
         status = 409
         reason = "Conflict"
@@ -156,15 +159,16 @@ def test_delete_flow_wraps_refusal_without_leaking_response_details(import_cd_mo
 
     calls = []
 
-    def delete_process_group(process_group, force=False, **kwargs):
+    def delete_process_group(process_group, force=False, refresh=True, **kwargs):
         calls.append((process_group, force))
         raise ApiError()
 
+    fake_nipyapi.canvas.get_flow = lambda pg_id="root": _root_flow(_entity("flow-pg", "Flow", "root", None))
     fake_nipyapi.canvas.delete_process_group = delete_process_group
     module = _load_manage_flows(import_cd_module, fake_nipyapi)
 
     with pytest.raises(RuntimeError) as raised:
-        module.delete_flow(_entity("flow-pg", "Flow", "root", None, revision=1))
+        module.delete_flows([{"name": "Flow"}], "registry", "https://example.invalid/nifi-api", "token")
 
     assert calls == [("flow-pg", True)]
     message = str(raised.value)
@@ -172,3 +176,15 @@ def test_delete_flow_wraps_refusal_without_leaking_response_details(import_cd_mo
     assert message.endswith("HTTP 409 Conflict")
     assert "Set-Cookie" not in message
     assert "sensitive" not in message
+
+
+def test_find_flow_pg_by_name_is_exact_and_rejects_duplicates(import_cd_module, fake_nipyapi):
+    groups = [_entity("a", "Flow", "root", None), _entity("b", "flow", "root", None)]
+    fake_nipyapi.canvas.get_flow = lambda pg_id="root": _root_flow(*groups)
+    module = _load_manage_flows(import_cd_module, fake_nipyapi)
+
+    assert module.find_flow_pg_by_name("Flow").id == "a"
+    assert module.find_flow_pg_by_name("FLOW") is None
+    groups.append(_entity("c", "Flow", "root", None))
+    with pytest.raises(RuntimeError, match="Several process groups under root are named 'Flow'"):
+        module.find_flow_pg_by_name("Flow")
