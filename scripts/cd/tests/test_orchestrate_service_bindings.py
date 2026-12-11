@@ -184,6 +184,30 @@ def test_runtime_modification_reconciles_root_parameter_context_before_root_serv
     assert call_order == ["controller-services", "providers", "root-context", "root-services"]
 
 
+def test_runtime_modification_deletes_removed_flows_and_providers_before_provider_reconcile(fake_nipyapi, import_cd_module, monkeypatch):
+    call_order = []
+    stubs = _orchestrate_stubs(call_order)
+    stubs["manage_service_bindings"] = types.SimpleNamespace(reconcile_service_bindings=lambda *args, **kwargs: None)
+    module = import_cd_module("orchestrate", stubs)
+    monkeypatch.setattr(module, "_runtime_url", lambda *args, **kwargs: "https://example.invalid/nifi-api")
+    monkeypatch.setattr(module, "_setup_flow_registries", lambda *args, **kwargs: None)
+    monkeypatch.setattr(module, "_delete_flows", lambda *args, **kwargs: call_order.append("delete-flows"))
+    monkeypatch.setattr(module, "_delete_parameter_providers", lambda *args, **kwargs: call_order.append("delete-providers"))
+    monkeypatch.setattr(module, "_reconcile_parameter_providers", lambda *args, **kwargs: call_order.append("providers") or [])
+    monkeypatch.setattr(module, "_reconcile_flows", lambda *args, **kwargs: call_order.append("flows"))
+    monkeypatch.setattr(module, "_reconcile_connectors", lambda *args, **kwargs: None)
+
+    module.apply_runtime_modification({
+        "new": {"name": "MY_RUNTIME", "database": "DB", "schema": "SCHEMA", "url": "https://example.invalid"},
+        "old": {},
+        "root_parameter_context_changes": {"blocked": []},
+        "flow_changes": {"deleted": [{"name": "Old Flow"}]},
+        "parameter_provider_changes": {"deleted": [{"name": "SnowflakeSecrets"}]},
+    }, {})
+
+    assert call_order == ["delete-flows", "delete-providers", "providers", "flows"]
+
+
 def test_runtime_modification_blocks_when_root_parameter_context_state_is_unreadable(fake_nipyapi, import_cd_module, monkeypatch):
     stubs = _orchestrate_stubs([])
     stubs["manage_service_bindings"] = types.SimpleNamespace(reconcile_service_bindings=lambda *args, **kwargs: None)

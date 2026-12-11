@@ -632,12 +632,10 @@ def apply_runtime_modification(mod, conn):
 
     _setup_flow_registries(rt, runtime_url)
     _reconcile_controller_services(rt, runtime_url)
-    pp_context_names = _reconcile_parameter_providers(rt, runtime_url)
-    _reconcile_root_parameter_context(rt, runtime_url, pp_context_names)
-    _reconcile_root_pg_controller_services(rt, runtime_url)
-    _reconcile_flows(rt, runtime_url, provider_context_names=pp_context_names)
-    _reconcile_connectors(rt, conn)
 
+    # Removed flows, then removed providers, go before provider reconcile: a removed provider
+    # can own a parameter group the runtime's auto-provisioned provider also discovers, and
+    # that provider's apply is refused while the removed one still holds the group's context.
     flow_changes = mod.get("flow_changes", {})
     if flow_changes.get("deleted"):
         _delete_flows(flow_changes["deleted"], rt, runtime_url)
@@ -645,6 +643,12 @@ def apply_runtime_modification(mod, conn):
     pp_changes = mod.get("parameter_provider_changes", {})
     if pp_changes.get("deleted"):
         _delete_parameter_providers(pp_changes["deleted"], runtime_url, nifi_auth=_get_nifi_auth(rt))
+
+    pp_context_names = _reconcile_parameter_providers(rt, runtime_url)
+    _reconcile_root_parameter_context(rt, runtime_url, pp_context_names)
+    _reconcile_root_pg_controller_services(rt, runtime_url)
+    _reconcile_flows(rt, runtime_url, provider_context_names=pp_context_names)
+    _reconcile_connectors(rt, conn)
 
     cs_changes = mod.get("controller_service_changes", {})
     if cs_changes.get("deleted"):

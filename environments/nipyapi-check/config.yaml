@@ -39,12 +39,6 @@ deployments:
               Personal Access Token: ${{ secrets.NIFIHUB_REGISTRY_PAT }}
               Default Branch: check/baseline
               Repository Path: flows
-        parameter_providers:
-          - name: SnowflakeSecrets
-            type: com.snowflake.openflow.runtime.parameter.snowflake.SnowflakeParameterProvider
-            sensitive_param_pattern: ".*"
-            properties:
-              Snowflake Connection Service: SnowflakeConnection
         controller_services:
           - name: SnowflakeConnection
             type: com.snowflake.openflow.runtime.services.snowflake.SnowflakeConnectionService
