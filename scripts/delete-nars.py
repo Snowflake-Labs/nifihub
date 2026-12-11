@@ -23,18 +23,19 @@ Usage:
 """
 
 import argparse
-import re
+import os
 import sys
 
 import nipyapi
 
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "cd"))
+
+from manage_flows import configure_nifi  # noqa: E402
+
 
 def delete_nars(nar_ids_file, runtime_url, pat):
     """Delete NARs listed in the given file."""
-    base = re.sub(r"/nifi/?$", "", runtime_url.rstrip("/"))
-    api_base = base + "/nifi-api"
-    nipyapi.utils.set_endpoint(api_base)
-    nipyapi.security.set_service_auth_token(service="nifi", token=pat)
+    configure_nifi(runtime_url, pat=pat)
 
     with open(nar_ids_file, "r") as f:
         nar_ids = [line.strip() for line in f if line.strip()]

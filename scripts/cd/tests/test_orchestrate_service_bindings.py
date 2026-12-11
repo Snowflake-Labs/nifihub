@@ -61,6 +61,7 @@ def _orchestrate_stubs(call_order, flow_pg_lookup=None):
         delete_flows=lambda *args, **kwargs: None,
         find_flow_pg_by_name=flow_pg_lookup or (lambda name: types.SimpleNamespace(id=f"pg-{name}", component=types.SimpleNamespace(name=name))),
         configure_nifi=lambda *args, **kwargs: None,
+        nifi_api_url=lambda url: url,
         start_flow=lambda pg_id, pg_name="": call_order.append(f"start:{pg_name}:{pg_id}"),
         stop_flow=lambda pg_id, pg_name="": call_order.append(f"stop:{pg_name}:{pg_id}"),
     )

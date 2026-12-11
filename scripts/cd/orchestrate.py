@@ -31,7 +31,7 @@ from manage_runtime import (
 )
 from manage_parameters import resolve_value
 from setup_registry_client import setup as setup_registry, find_registry_client, delete_registry_client
-from manage_flows import reconcile_flows, delete_flows, find_flow_pg_by_name, configure_nifi, start_flow, stop_flow
+from manage_flows import reconcile_flows, delete_flows, find_flow_pg_by_name, configure_nifi, nifi_api_url, start_flow, stop_flow
 from manage_parameters import reconcile_flow_parameters, add_inherited_parameter_contexts, apply_parameter_overrides
 from manage_assets import reconcile_flow_assets
 from manage_controller_services import (
@@ -118,12 +118,7 @@ def get_runtime_url(database, schema, runtime_name, account_url="", **conn):
     row = rows[0] if isinstance(rows, list) else rows
     server_url = row.get("server_url") or row.get("SERVER_URL")
     if server_url:
-        url = server_url.rstrip("/")
-        if url.endswith("/nifi"):
-            url = url[:-5] + "/nifi-api"
-        else:
-            url = url + "/nifi-api"
-        return url
+        return nifi_api_url(server_url)
     key = row.get("key") or row.get("KEY")
     if not key:
         return ""
@@ -142,9 +137,7 @@ def _runtime_url(rt, conn):
     """Return the NiFi runtime URL from config if present, otherwise query via SQL."""
     url = rt.get("url", "")
     if url:
-        if not url.rstrip("/").endswith("/nifi-api"):
-            url = url.rstrip("/") + "/nifi-api"
-        return url
+        return nifi_api_url(url)
     return get_runtime_url(rt["database"], rt["schema"], rt["name"], **conn)
 
 

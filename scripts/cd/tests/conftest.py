@@ -229,6 +229,9 @@ def _build_fake_nipyapi_module():
     module.utils = types.SimpleNamespace(
         set_endpoint=lambda url, **kwargs: setattr(module.config.nifi_config, "host", url),
     )
+    module.profiles = types.SimpleNamespace(
+        switch=lambda config: setattr(module.config.nifi_config, "host", config["nifi_url"]),
+    )
     module.canvas = types.SimpleNamespace(
         get_root_pg_id=lambda: "root",
         schedule_process_group=lambda *args, **kwargs: None,

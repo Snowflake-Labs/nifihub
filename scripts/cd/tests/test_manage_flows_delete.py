@@ -74,8 +74,41 @@ def test_format_safe_exception_sanitizes_regex_fallback_for_header_only_errors(i
     assert message == "_HeaderBodyOnlyError"
 
 
+@pytest.mark.parametrize("url", [
+    "https://host/runtime",
+    "https://host/runtime/",
+    "https://host/runtime/nifi",
+    "https://host/runtime/nifi/",
+    "https://host/runtime/nifi-api",
+    "https://host/runtime/nifi-api/",
+])
+def test_nifi_api_url_accepts_base_ui_and_api_urls(import_cd_module, fake_nipyapi, url):
+    module = _load_manage_flows(import_cd_module, fake_nipyapi)
+
+    assert module.nifi_api_url(url) == "https://host/runtime/nifi-api"
+
+
+def test_configure_nifi_switches_with_token_or_login(import_cd_module, fake_nipyapi):
+    configs = []
+    fake_nipyapi.profiles.switch = configs.append
+    module = _load_manage_flows(import_cd_module, fake_nipyapi)
+
+    module.configure_nifi("https://host/runtime/nifi", pat="token")
+    module.configure_nifi(
+        "https://host/runtime",
+        pat="ignored",
+        nifi_auth={"type": "username_password", "username": "u", "password": "p", "verify_ssl": False},
+    )
+
+    assert configs == [
+        {"nifi_url": "https://host/runtime/nifi-api", "nifi_bearer_token": "token"},
+        {"nifi_url": "https://host/runtime/nifi-api", "nifi_user": "u", "nifi_pass": "p",
+         "nifi_verify_ssl": False},
+    ]
+
+
 def test_delete_flows_wraps_configure_nifi_errors(import_cd_module, fake_nipyapi):
-    fake_nipyapi.security.service_login = lambda **kwargs: (_ for _ in ()).throw(_HeaderBodyOnlyError())
+    fake_nipyapi.profiles.switch = lambda config: (_ for _ in ()).throw(_HeaderBodyOnlyError())
     module = _load_manage_flows(import_cd_module, fake_nipyapi)
 
     with pytest.raises(RuntimeError, match="Failed to configure NiFi client for flow delete") as raised:

@@ -25,7 +25,7 @@ from validate_pr import snow_sql
 from config_runtime_mode import all_configured_runtimes_are_url_managed, deployment_is_url_managed, load_config
 from describe_nifi_state import describe_nifi_state
 from manage_connectors import get_connector_config
-from manage_flows import configure_nifi
+from manage_flows import configure_nifi, nifi_api_url
 
 
 def _resolve_nifi_auth(rt_cfg):
@@ -233,9 +233,7 @@ def build_live_state(config_path, conn=None):
             for rt_cfg in dep_runtimes_cfg:
                 rt_name = rt_cfg["name"]
                 rt_url = rt_cfg["url"]
-                runtime_api_url = rt_url.rstrip("/")
-                if not runtime_api_url.endswith("/nifi-api"):
-                    runtime_api_url += "/nifi-api"
+                runtime_api_url = nifi_api_url(rt_url)
                 nifi_auth = _resolve_nifi_auth(rt_cfg)
                 nifi_pat = os.environ.get("NIFI_RUNTIME_PAT", "")
                 rt_entry = {
@@ -350,11 +348,7 @@ def build_live_state(config_path, conn=None):
                 if not server_url and rt_cfg_match:
                     server_url = rt_cfg_match.get("url", "")
                 if server_url:
-                    runtime_api_url = server_url.rstrip("/")
-                    if runtime_api_url.endswith("/nifi"):
-                        runtime_api_url = runtime_api_url[:-5] + "/nifi-api"
-                    elif not runtime_api_url.endswith("/nifi-api"):
-                        runtime_api_url += "/nifi-api"
+                    runtime_api_url = nifi_api_url(server_url)
                     try:
                         nifi_state = describe_nifi_state(
                             runtime_api_url,

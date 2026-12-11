@@ -22,18 +22,19 @@ Usage:
 """
 
 import argparse
-import re
+import os
 import sys
 
 import nipyapi
 
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "cd"))
+
+from manage_flows import configure_nifi  # noqa: E402
+
 
 def cleanup(pg_id, runtime_url, pat):
     """Remove a deployed process group from the runtime."""
-    base = re.sub(r"/nifi/?$", "", runtime_url.rstrip("/"))
-    api_base = base + "/nifi-api"
-    nipyapi.utils.set_endpoint(api_base)
-    nipyapi.security.set_service_auth_token(service="nifi", token=pat)
+    configure_nifi(runtime_url, pat=pat)
 
     print("Deleting process group %s (stop, disable, empty queues, delete) ..." % pg_id, file=sys.stderr)
     nipyapi.canvas.delete_process_group(pg_id, force=True, identifier_type="id")

@@ -40,7 +40,7 @@ from manage_eai import create_runtime_eai
 from manage_runtime import create_runtime, describe_runtime
 from manage_parameters import resolve_value
 from setup_registry_client import setup as setup_registry
-from manage_flows import configure_nifi
+from manage_flows import configure_nifi, nifi_api_url
 from manage_controller_services import reconcile_controller_services
 from manage_parameter_providers import reconcile_parameter_providers
 
@@ -63,14 +63,7 @@ def get_runtime_url(database, schema, runtime_name, conn):
         return ""
     row = rows[0] if isinstance(rows, list) else rows
     server_url = row.get("server_url") or row.get("SERVER_URL")
-    if server_url:
-        url = server_url.rstrip("/")
-        if url.endswith("/nifi"):
-            url = url[:-5] + "/nifi-api"
-        else:
-            url = url + "/nifi-api"
-        return url
-    return ""
+    return nifi_api_url(server_url) if server_url else ""
 
 
 def provision(config_path, runtime_name):

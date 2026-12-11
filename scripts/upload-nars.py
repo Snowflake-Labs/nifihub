@@ -31,10 +31,13 @@ Usage:
 import argparse
 import glob
 import os
-import re
 import sys
 
 import nipyapi
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "cd"))
+
+from manage_flows import configure_nifi  # noqa: E402
 
 
 def _installed_nar(group, artifact, version):
@@ -47,10 +50,7 @@ def _installed_nar(group, artifact, version):
 
 def upload_nars(nar_dir, runtime_url, pat):
     """Upload all .nar files found under nar_dir and return their identifiers."""
-    base = re.sub(r"/nifi/?$", "", runtime_url.rstrip("/"))
-    api_base = base + "/nifi-api"
-    nipyapi.utils.set_endpoint(api_base)
-    nipyapi.security.set_service_auth_token(service="nifi", token=pat)
+    configure_nifi(runtime_url, pat=pat)
 
     nar_files = sorted(glob.glob(os.path.join(nar_dir, "**", "*.nar"), recursive=True))
     if not nar_files:

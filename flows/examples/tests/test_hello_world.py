@@ -113,11 +113,7 @@ def nifi_runtime():
         pytest.skip("No runtime URL/PAT — skipping runtime tests")
     if nipyapi is None:
         pytest.skip("nipyapi not available")
-    api_url = url.rstrip("/")
-    if not api_url.endswith("/nifi-api"):
-        api_url += "/nifi-api"
-    nipyapi.config.nifi_config.host = api_url
-    nipyapi.security.set_service_auth_token(service="nifi", token=pat)
+    nipyapi.profiles.switch({"nifi_url": url, "nifi_bearer_token": pat})
     return nipyapi
 
 

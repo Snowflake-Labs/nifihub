@@ -26,17 +26,19 @@ The runtime URL should be the instance base path (without /nifi/ or /nifi-api).
 
 import argparse
 import json
-import re
+import os
 import sys
 
 import nipyapi
 
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "cd"))
+
+from manage_flows import configure_nifi  # noqa: E402
+
 
 def deploy(flow_path, runtime_url, pat):
     """Upload a flow definition to the Snowflake runtime and return its status with components."""
-    base = re.sub(r"/nifi-api/?$", "", re.sub(r"/nifi/?$", "", runtime_url.rstrip("/")))
-    nipyapi.utils.set_endpoint(base + "/nifi-api")
-    nipyapi.security.set_service_auth_token(service="nifi", token=pat)
+    configure_nifi(runtime_url, pat=pat)
 
     root_pg_id = nipyapi.canvas.get_root_pg_id()
     print("Connected to runtime. Root process group: %s" % root_pg_id, file=sys.stderr)

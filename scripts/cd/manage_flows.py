@@ -22,34 +22,37 @@ import nipyapi
 from safe_exceptions import format_safe_exception
 
 
+def nifi_api_url(url):
+    """Return the NiFi API URL for a runtime base URL, its /nifi UI URL, or its API URL."""
+    url = url.rstrip("/")
+    if url.endswith("/nifi-api"):
+        return url
+    if url.endswith("/nifi"):
+        url = url[: -len("/nifi")]
+    return url + "/nifi-api"
+
+
 def configure_nifi(runtime_url, pat=None, nifi_auth=None):
-    """Configure nipyapi to connect to a NiFi instance.
+    """Connect nipyapi to a NiFi runtime.
 
     Args:
-        runtime_url: NiFi base URL (with or without /nifi-api suffix).
+        runtime_url: runtime base URL, its /nifi UI URL, or its /nifi-api URL.
         pat: Bearer token (Snowflake PAT). Used when nifi_auth is not provided.
         nifi_auth: Dict with auth config. Supported types:
             {"type": "username_password", "username": "...", "password": "...",
              "verify_ssl": True}
-            When provided, uses nipyapi.security.service_login() to obtain a JWT
-            via POST /nifi-api/access/token (standard OSS NiFi auth flow).
+            Logs in through NiFi's standard OSS token flow.
     """
-    api_url = runtime_url.rstrip("/")
-    if api_url.endswith("/nifi"):
-        api_url = api_url[:-5]
-    if not api_url.endswith("/nifi-api"):
-        api_url += "/nifi-api"
-    nipyapi.utils.set_endpoint(api_url)
-
+    config = {"nifi_url": nifi_api_url(runtime_url)}
     if nifi_auth and nifi_auth.get("type") == "username_password":
-        nipyapi.config.nifi_config.verify_ssl = nifi_auth.get("verify_ssl", True)
-        nipyapi.security.service_login(
-            service="nifi",
-            username=nifi_auth["username"],
-            password=nifi_auth["password"],
+        config.update(
+            nifi_user=nifi_auth["username"],
+            nifi_pass=nifi_auth["password"],
+            nifi_verify_ssl=nifi_auth.get("verify_ssl", True),
         )
     elif pat:
-        nipyapi.security.set_service_auth_token(token=pat, service="nifi")
+        config["nifi_bearer_token"] = pat
+    nipyapi.profiles.switch(config)
 
 
 def find_registry_client(name):

@@ -84,7 +84,9 @@ def test_describe_live_state_main_skips_conn_for_url_only(tmp_path, monkeypatch,
             describe_nifi_state=lambda *args, **kwargs: {"flows": [], "flow_registries": []}
         ),
         "manage_connectors": types.SimpleNamespace(get_connector_config=lambda *args, **kwargs: pytest.fail("connector config should not be fetched")),
-        "manage_flows": types.SimpleNamespace(configure_nifi=lambda *args, **kwargs: None),
+        "manage_flows": types.SimpleNamespace(
+            configure_nifi=lambda *args, **kwargs: None, nifi_api_url=lambda url: url
+        ),
     }
     module = import_cd_module("describe_live_state", stubs)
 
@@ -110,7 +112,9 @@ def test_describe_live_state_main_keeps_diagnostics_out_of_json_stdout(tmp_path,
     stubs = {
         "describe_nifi_state": types.SimpleNamespace(describe_nifi_state=lambda *args, **kwargs: {}),
         "manage_connectors": types.SimpleNamespace(get_connector_config=lambda *args, **kwargs: {}),
-        "manage_flows": types.SimpleNamespace(configure_nifi=lambda *args, **kwargs: None),
+        "manage_flows": types.SimpleNamespace(
+            configure_nifi=lambda *args, **kwargs: None, nifi_api_url=lambda url: url
+        ),
     }
     module = import_cd_module("describe_live_state", stubs)
     monkeypatch.setattr(module, "_conn", lambda: {"account_url": "https://acct", "pat": "pat", "user": "user", "role": "ROLE"})
@@ -136,7 +140,9 @@ def test_describe_live_state_main_uses_conn_when_not_all_url_managed(tmp_path, m
     stubs = {
         "describe_nifi_state": types.SimpleNamespace(describe_nifi_state=lambda *args, **kwargs: {}),
         "manage_connectors": types.SimpleNamespace(get_connector_config=lambda *args, **kwargs: {}),
-        "manage_flows": types.SimpleNamespace(configure_nifi=lambda *args, **kwargs: None),
+        "manage_flows": types.SimpleNamespace(
+            configure_nifi=lambda *args, **kwargs: None, nifi_api_url=lambda url: url
+        ),
     }
     module = import_cd_module("describe_live_state", stubs)
 

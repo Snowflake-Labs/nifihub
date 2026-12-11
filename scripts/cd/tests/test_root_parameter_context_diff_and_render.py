@@ -556,7 +556,9 @@ deployments:
             describe_nifi_state=lambda *args, **kwargs: describe_calls.append(kwargs.get("desired_root_parameter_context")) or {"flows": [], "flow_registries": [], "root_parameter_context": {"entries": []}}
         ),
         "manage_connectors": types.SimpleNamespace(get_connector_config=lambda *args, **kwargs: {}),
-        "manage_flows": types.SimpleNamespace(configure_nifi=lambda *args, **kwargs: None),
+        "manage_flows": types.SimpleNamespace(
+            configure_nifi=lambda *args, **kwargs: None, nifi_api_url=lambda url: url
+        ),
     }
     module = import_cd_module("describe_live_state", stubs)
     module.load_config = lambda _path: {
