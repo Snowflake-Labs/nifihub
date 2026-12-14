@@ -16,48 +16,9 @@
 #!/usr/bin/env python3
 import argparse
 import json
-import os
-import subprocess
-import sys
-import tempfile
-import time
 
 
-def _parse_account(account_url):
-    host = account_url.replace("https://", "").replace("http://", "").rstrip("/")
-    account = host.split(".snowflakecomputing.com")[0] if ".snowflakecomputing.com" in host else host
-    return account, host
-
-
-def snow_sql(sql, account_url, pat, user, role, database=None, schema=None, timeout=120):
-    account, host = _parse_account(account_url)
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".token", delete=False) as f:
-        f.write(pat.strip())
-        token_file = f.name
-    try:
-        cmd = [
-            "snow", "sql", "-q", sql,
-            "-x",
-            "--account", account,
-            "--host", host,
-            "--user", user,
-            "--authenticator", "PROGRAMMATIC_ACCESS_TOKEN",
-            "--token-file-path", token_file,
-            "--role", role,
-            "--format", "json",
-        ]
-        if database:
-            cmd.extend(["--database", database])
-        if schema:
-            cmd.extend(["--schema", schema])
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    finally:
-        os.unlink(token_file)
-    if result.returncode != 0:
-        raise RuntimeError(f"snow sql failed: {result.stderr}\nSQL: {sql}")
-    if result.stdout.strip():
-        return json.loads(result.stdout)
-    return []
+from snowflake_sql import describe, snow_sql
 
 
 def fqn(database, schema, name):
@@ -106,11 +67,8 @@ def drop_network_rule(name, database, schema, **kwargs):
 
 
 def eai_exists(name, **kwargs):
-    try:
-        rows = snow_sql(f"DESCRIBE EXTERNAL ACCESS INTEGRATION {name}", **kwargs)
-        return bool(rows)
-    except Exception:
-        return False
+    """Whether the EAI exists; a failure other than not-found raises."""
+    return describe(f"DESCRIBE EXTERNAL ACCESS INTEGRATION {name}", **kwargs) is not None
 
 
 def create_eai(name, network_rule_fqns, database, schema, grant_to_role=None, **kwargs):

@@ -21,7 +21,7 @@ from contextlib import redirect_stdout
 
 import yaml
 
-from validate_pr import snow_sql
+from snowflake_sql import SnowflakeNotFound, describe, snow_sql
 from config_runtime_mode import all_configured_runtimes_are_url_managed, deployment_is_url_managed, load_config
 from describe_nifi_state import describe_nifi_state
 from manage_connectors import get_connector_config
@@ -68,62 +68,34 @@ def _eai_name_for_runtime(runtime_name):
 
 
 def list_deployments(conn):
-    rows, err = snow_sql("SHOW OPENFLOW DEPLOYMENTS IN ACCOUNT", **conn)
-    if err:
-        print(f"[live] Error listing deployments: {err}", file=sys.stderr)
-        return []
-    return rows or []
+    return snow_sql("SHOW OPENFLOW DEPLOYMENTS IN ACCOUNT", **conn) or []
 
 
 def describe_deployment(name, conn):
-    rows, err = snow_sql(f"DESCRIBE OPENFLOW DEPLOYMENT {name}", **conn)
-    if err:
-        return None
-    if rows and isinstance(rows, list):
-        return rows[0]
-    return rows
+    return describe(f"DESCRIBE OPENFLOW DEPLOYMENT {name}", **conn)
 
 
 def list_runtimes(conn):
-    rows, err = snow_sql("SHOW OPENFLOW RUNTIMES IN ACCOUNT", **conn)
-    if err:
-        print(f"[live] Error listing runtimes: {err}", file=sys.stderr)
-        return []
-    return rows or []
+    return snow_sql("SHOW OPENFLOW RUNTIMES IN ACCOUNT", **conn) or []
 
 
 def describe_runtime(name, database, schema, conn):
-    fqn = f"{database}.{schema}.{name}"
-    rows, err = snow_sql(f"DESCRIBE OPENFLOW RUNTIME {fqn}", **conn)
-    if err:
-        return None
-    if rows and isinstance(rows, list):
-        return rows[0]
-    return rows
+    return describe(f"DESCRIBE OPENFLOW RUNTIME {database}.{schema}.{name}", **conn)
 
 
 def list_connectors(conn):
-    rows, err = snow_sql("SHOW OPENFLOW CONNECTORS IN ACCOUNT", **conn)
-    if err:
-        print(f"[live] Error listing connectors: {err}", file=sys.stderr)
-        return []
-    return rows or []
+    return snow_sql("SHOW OPENFLOW CONNECTORS IN ACCOUNT", **conn) or []
 
 
 def describe_eai(eai_name, conn):
-    rows, err = snow_sql(f"DESCRIBE EXTERNAL ACCESS INTEGRATION {eai_name}", **conn)
-    if err:
+    try:
+        return snow_sql(f"DESCRIBE EXTERNAL ACCESS INTEGRATION {eai_name}", **conn) or []
+    except SnowflakeNotFound:
         return None
-    return rows or []
 
 
 def describe_network_rule(fqn, conn):
-    rows, err = snow_sql(f"DESCRIBE NETWORK RULE {fqn}", **conn)
-    if err:
-        return None
-    if rows and isinstance(rows, list):
-        return rows[0]
-    return rows
+    return describe(f"DESCRIBE NETWORK RULE {fqn}", **conn)
 
 
 def get_network_rules_for_runtime(runtime_name, database, schema, conn):

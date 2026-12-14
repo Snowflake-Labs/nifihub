@@ -16,44 +16,11 @@
 #!/usr/bin/env python3
 import argparse
 import json
-import os
-import subprocess
 import sys
-import tempfile
 import time
 
 
-def _parse_account(account_url):
-    host = account_url.replace("https://", "").replace("http://", "").rstrip("/")
-    account = host.split(".snowflakecomputing.com")[0] if ".snowflakecomputing.com" in host else host
-    return account, host
-
-
-def snow_sql(sql, account_url, pat, user, role, timeout=300):
-    account, host = _parse_account(account_url)
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".token", delete=False) as f:
-        f.write(pat.strip())
-        token_file = f.name
-    try:
-        cmd = [
-            "snow", "sql", "-q", sql,
-            "-x",
-            "--account", account,
-            "--host", host,
-            "--user", user,
-            "--authenticator", "PROGRAMMATIC_ACCESS_TOKEN",
-            "--token-file-path", token_file,
-            "--role", role,
-            "--format", "json",
-        ]
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    finally:
-        os.unlink(token_file)
-    if result.returncode != 0:
-        raise RuntimeError(f"snow sql failed: {result.stderr}\nSQL: {sql}")
-    if result.stdout.strip():
-        return json.loads(result.stdout)
-    return []
+from snowflake_sql import describe, snow_sql
 
 
 def create_deployment(name, deployment_type, display_name=None, comment=None, **kwargs):
@@ -65,8 +32,6 @@ def create_deployment(name, deployment_type, display_name=None, comment=None, **
     print(f"[deployment] Creating {name}...")
     try:
         snow_sql(sql, timeout=900, **kwargs)
-    except (subprocess.TimeoutExpired, TimeoutError):
-        print(f"[deployment] CREATE command timed out, polling for status...")
     except RuntimeError as e:
         err = str(e).lower()
         if "already exists" in err:
@@ -95,10 +60,8 @@ def alter_deployment(name, changed_fields, **kwargs):
 
 
 def describe_deployment(name, **kwargs):
-    rows = snow_sql(f"DESCRIBE OPENFLOW DEPLOYMENT {name}", **kwargs)
-    if rows:
-        return rows[0] if isinstance(rows, list) else rows
-    return None
+    """The deployment's DESCRIBE row, or None when it does not exist; other failures raise."""
+    return describe(f"DESCRIBE OPENFLOW DEPLOYMENT {name}", **kwargs)
 
 
 def wait_deployment_status(name, target_statuses, timeout=600, **kwargs):

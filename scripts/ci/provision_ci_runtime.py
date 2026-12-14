@@ -35,7 +35,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "cd"))
 
 import yaml
 
-from manage_deployment import snow_sql
+from snowflake_sql import snow_sql
 from manage_eai import create_runtime_eai
 from manage_runtime import create_runtime
 from manage_flows import nifi_api_url, nifi_session

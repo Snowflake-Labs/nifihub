@@ -16,48 +16,22 @@
 #!/usr/bin/env python3
 import json
 import os
-import subprocess
 import sys
-import tempfile
 
 import yaml
 from jsonschema import validate, ValidationError
 
 from config_runtime_mode import all_configured_runtimes_are_url_managed
 from manage_parameters import _SECRET_RE
+from snowflake_sql import snow_sql as _snow_sql
 
 
-def _parse_account(account_url):
-    host = account_url.replace("https://", "").replace("http://", "").rstrip("/")
-    account = host.split(".snowflakecomputing.com")[0] if ".snowflakecomputing.com" in host else host
-    return account, host
-
-
-def snow_sql(sql, account_url, pat, user, role, timeout=120):
-    account, host = _parse_account(account_url)
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".token", delete=False) as f:
-        f.write(pat.strip())
-        token_file = f.name
+def snow_sql(sql, **conn):
+    """Run sql; returns (rows, None), or (None, error text) so the PR check can report it."""
     try:
-        cmd = [
-            "snow", "sql", "-q", sql,
-            "-x",
-            "--account", account,
-            "--host", host,
-            "--user", user,
-            "--authenticator", "PROGRAMMATIC_ACCESS_TOKEN",
-            "--token-file-path", token_file,
-            "--role", role,
-            "--format", "json",
-        ]
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    finally:
-        os.unlink(token_file)
-    if result.returncode != 0:
-        return None, result.stderr
-    if result.stdout.strip():
-        return json.loads(result.stdout), None
-    return [], None
+        return _snow_sql(sql, **conn), None
+    except RuntimeError as exc:
+        return None, str(exc)
 
 
 def validate_schema(config_path, schema_path):

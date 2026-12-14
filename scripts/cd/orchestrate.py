@@ -51,19 +51,11 @@ def get_conn():
 
 
 def deployment_exists(name, conn):
-    try:
-        desc = describe_deployment(name, **conn)
-        return desc is not None
-    except Exception:
-        return False
+    return describe_deployment(name, **conn) is not None
 
 
 def runtime_exists(name, database, schema, conn):
-    try:
-        desc = describe_runtime(name, database, schema, **conn)
-        return desc is not None
-    except Exception:
-        return False
+    return describe_runtime(name, database, schema, **conn) is not None
 
 
 def get_runtime_url(database, schema, runtime_name, account_url="", **conn):

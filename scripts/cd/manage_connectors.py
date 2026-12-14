@@ -19,7 +19,7 @@ import os
 import tempfile
 import time
 
-from manage_deployment import snow_sql
+from snowflake_sql import describe, snow_sql
 
 
 def fqn(database, schema, name):
@@ -33,11 +33,8 @@ def _get_status(desc):
 
 
 def describe_connector(name, database, schema, **kwargs):
-    connector_fqn = fqn(database, schema, name)
-    rows = snow_sql(f"DESCRIBE OPENFLOW CONNECTOR {connector_fqn}", **kwargs)
-    if rows:
-        return rows[0] if isinstance(rows, list) else rows
-    return None
+    """The connector's DESCRIBE row, or None when it does not exist; other failures raise."""
+    return describe(f"DESCRIBE OPENFLOW CONNECTOR {fqn(database, schema, name)}", **kwargs)
 
 
 def create_connector(name, runtime_name, database, schema, definition,
@@ -59,11 +56,7 @@ def create_connector(name, runtime_name, database, schema, definition,
 
 
 def connector_exists(name, database, schema, **kwargs):
-    try:
-        desc = describe_connector(name, database, schema, **kwargs)
-        return desc is not None
-    except Exception:
-        return False
+    return describe_connector(name, database, schema, **kwargs) is not None
 
 
 def get_connector_config_uri(name, database, schema, **kwargs):
