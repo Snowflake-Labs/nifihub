@@ -21,8 +21,10 @@ from contextlib import redirect_stdout
 
 import yaml
 
-from snowflake_sql import SnowflakeNotFound, describe, snow_sql
-from config_runtime_mode import all_configured_runtimes_are_url_managed, deployment_is_url_managed, load_config
+from snowflake_sql import SnowflakeNotFound, describe, log_session_identity, snow_sql
+from config_runtime_mode import (
+    all_configured_runtimes_are_url_managed, deployment_is_url_managed, load_config, runtime_is_url_managed,
+)
 from describe_nifi_state import describe_nifi_state
 from manage_connectors import get_connector_config
 from manage_flows import nifi_api_url, nifi_session
@@ -176,6 +178,8 @@ def build_live_state(config_path, conn=None):
         if not live_dep:
             dep_runtimes_cfg = dep_cfg.get("runtimes", [])
             if not deployment_is_url_managed(dep_cfg):
+                print(f"[live] Deployment {dep_name} not found for role {conn['role'] if conn else '-'} "
+                      "— will be created")
                 continue
             dep_entry = {
                 "name": dep_name,
@@ -233,6 +237,11 @@ def build_live_state(config_path, conn=None):
             if (_get(r, "deployment") or "").upper() == dep_name.upper()
             and not (_get(r, "name") or "").upper().startswith("CI_")
         ]
+        seen = {(_get(r, "name") or "").upper() for r in dep_runtimes}
+        for rt_cfg in dep_cfg.get("runtimes", []):
+            if rt_cfg["name"].upper() not in seen and not runtime_is_url_managed(rt_cfg):
+                print(f"[live] Runtime {rt_cfg['name']} not found for role {conn['role'] if conn else '-'} "
+                      "— will be created")
 
         for rt in dep_runtimes:
             rt_name = _get(rt, "name")
@@ -333,6 +342,8 @@ def main():
     # stdout is the machine-readable JSON contract consumed by diff_live.py.
     # Route diagnostics from nested reconciliation helpers to stderr.
     with redirect_stdout(sys.stderr):
+        if conn:
+            log_session_identity(**conn)
         state = build_live_state(config_path, conn)
     json.dump(state, sys.stdout, indent=2)
     print(file=sys.stdout)

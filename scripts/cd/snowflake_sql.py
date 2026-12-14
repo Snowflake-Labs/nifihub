@@ -83,6 +83,16 @@ def snow_sql(sql, account_url, pat, user, role, database=None, schema=None, time
     return []
 
 
+def log_session_identity(**conn):
+    """Print who the CD runs as, so a missing object can be read against the role that looked.
+
+    Also the first query of a run, so a connection failure stops it here.
+    """
+    row = snow_sql("SELECT CURRENT_USER() AS U, CURRENT_ROLE() AS R, CURRENT_SECONDARY_ROLES() AS S", **conn)[0]
+    secondary = json.loads(row.get("S") or "{}").get("roles") or "none"
+    print(f"[preflight] Operating as user {row.get('U')} with role {row.get('R')} (secondary roles: {secondary})")
+
+
 def describe(sql, **conn):
     """The first row DESCRIBE returns, or None when the object is not there; other failures raise."""
     try:

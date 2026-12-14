@@ -15,6 +15,7 @@
 # limitations under the License.
 
 """An unreachable or refusing Snowflake must never read as "the object does not exist"."""
+import json
 import subprocess
 import types
 
@@ -28,6 +29,25 @@ NOT_FOUND = (
 NO_CONNECTION = (
     "Error: Could not connect to Snowflake. Reason: 250001: Could not connect to\n"
     "Snowflake backend after 2 attempt(s).Aborting"
+)
+# Captured on SFSEEUROPE-NIFIHUB, 2026-12-14: a network policy blocking the CI user,
+NETWORK_BLOCKED = (
+    "Could not connect to Snowflake. Reason: 390422 (08001): Failed to connect to\n"
+    "DB: sfseeurope-nifihub.snowflakecomputing.com:443. Incoming request with\n"
+    "IP/Token 192.0.2.10 is not allowed to access Snowflake. Contact your\n"
+    "account administrator."
+)
+# the CI token asked for a role it may not use,
+ROLE_REFUSED = (
+    "Could not connect to Snowflake. Reason: 390186 (08001): Failed to connect to\n"
+    "DB: sfseeurope-nifihub.snowflakecomputing.com:443. Role\n"
+    "'NIFIHUB_TEST_NOACCESS' specified in the connect string is not granted to\n"
+    "this user, or is not permitted for the credentials being used."
+)
+# and a role without access describing a runtime that exists: the same code as missing, by design.
+NO_ACCESS = (
+    "Error: 002003 (02000): SQL compilation error:\n"
+    "Database 'OPENFLOW' does not exist or not authorized."
 )
 CONN = {"account_url": "https://acct.snowflakecomputing.com", "pat": "pat", "user": "u", "role": "r"}
 
@@ -60,12 +80,27 @@ def test_only_002003_is_not_found(snowflake):
         module.snow_sql("DESCRIBE OPENFLOW DEPLOYMENT X", **CONN)
     assert module.describe("DESCRIBE OPENFLOW DEPLOYMENT X", **CONN) is None
 
+    outcome["next"] = _done(1, stderr=NO_ACCESS)
+    assert module.describe("DESCRIBE OPENFLOW RUNTIME OPENFLOW.OPENFLOW.X", **CONN) is None
+
+
+def test_session_identity_is_logged(snowflake, capsys):
+    module, outcome = snowflake
+    outcome["next"] = _done(0, stdout=json.dumps([{"U": "CI_USER", "R": "OPENFLOW_ADMIN", "S": '{"roles":""}'}]))
+
+    module.log_session_identity(**CONN)
+    assert capsys.readouterr().out == (
+        "[preflight] Operating as user CI_USER with role OPENFLOW_ADMIN (secondary roles: none)\n")
+
+    outcome["next"] = _done(1, stderr=NETWORK_BLOCKED)
+    with pytest.raises(RuntimeError, match="390422"):
+        module.log_session_identity(**CONN)
+
 
 @pytest.mark.parametrize("failure", [
     _done(1, stderr=NO_CONNECTION),
-    # Illustrative refusals (network policy, bad token); only "not 002003" matters here.
-    _done(1, stderr="Error: 390432 (08004): Incoming request with IP/Token 192.0.2.1 is not allowed"),
-    _done(1, stderr="Error: 394304 (08004): Programmatic access token is invalid."),
+    _done(1, stderr=NETWORK_BLOCKED),
+    _done(1, stderr=ROLE_REFUSED),
     subprocess.TimeoutExpired(cmd="snow", timeout=300),
 ])
 def test_other_failures_raise_and_are_never_read_as_absent(snowflake, failure):

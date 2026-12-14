@@ -119,6 +119,7 @@ def test_describe_live_state_main_keeps_diagnostics_out_of_json_stdout(tmp_path,
     }
     module = import_cd_module("describe_live_state", stubs)
     monkeypatch.setattr(module, "_conn", lambda: {"account_url": "https://acct", "pat": "pat", "user": "user", "role": "ROLE"})
+    monkeypatch.setattr(module, "log_session_identity", lambda **conn: print("[preflight] identity"))
 
     def noisy_build_live_state(_path, _conn):
         print("[helper] diagnostic output")
@@ -133,6 +134,7 @@ def test_describe_live_state_main_keeps_diagnostics_out_of_json_stdout(tmp_path,
     assert json.loads(captured.out) == {"deployments": []}
     assert "diagnostic output" not in captured.out
     assert "diagnostic output" in captured.err
+    assert "[preflight] identity" in captured.err
 
 
 @pytest.mark.parametrize("config_factory", [_som_config, _mixed_config])
@@ -151,6 +153,7 @@ def test_describe_live_state_main_uses_conn_when_not_all_url_managed(tmp_path, m
     calls = []
 
     monkeypatch.setattr(module, "_conn", lambda: calls.append("conn") or sentinel_conn)
+    monkeypatch.setattr(module, "log_session_identity", lambda **conn: calls.append(("identity", conn)))
 
     def fake_build_live_state(path, conn=None):
         calls.append((path, conn))
@@ -162,7 +165,7 @@ def test_describe_live_state_main_uses_conn_when_not_all_url_managed(tmp_path, m
 
     module.main()
 
-    assert calls == ["conn", (str(config_path), sentinel_conn)]
+    assert calls == ["conn", ("identity", sentinel_conn), (str(config_path), sentinel_conn)]
 
 
 def test_validate_pr_skips_snowflake_for_url_only_config(tmp_path, monkeypatch, import_cd_module, capsys):

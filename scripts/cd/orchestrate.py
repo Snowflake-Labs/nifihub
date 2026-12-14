@@ -32,6 +32,7 @@ from manage_parameters import resolve_value
 from manage_flows import nifi_api_url, nifi_session
 from nifi_runtime import apply_nifi, remove_runtime_nifi
 from safe_exceptions import format_safe_exception
+from snowflake_sql import log_session_identity
 from manage_connectors import (
     create_connector, connector_exists, describe_connector,
     apply_connector_config, get_connector_config, put_connector_config,
@@ -255,7 +256,7 @@ def apply_deployment_modifications(modified_deps, conn, errors):
         som_needed = any(_has_som_api(rt) for rt in all_rts)
 
         if som_needed and not deployment_exists(dep["name"], conn):
-            print(f"[orchestrate] Deployment {dep['name']} not found — falling back to CREATE")
+            print(f"[orchestrate] Deployment {dep['name']} not found for role {conn['role']} — falling back to CREATE")
             all_create = rtc.get("created", []) + [m["new"] for m in rtc.get("modified", [])]
             fallback = {**dep, "runtimes_to_create": all_create}
             apply_deployment_creates([fallback], conn, errors)
@@ -282,7 +283,8 @@ def apply_deployment_modifications(modified_deps, conn, errors):
                         or runtime_exists(rt_new["name"], rt_new["database"], rt_new["schema"], conn)
                     )
                     if not exists:
-                        print(f"[orchestrate] Runtime {rt_new['name']} not found — falling back to CREATE")
+                        print(f"[orchestrate] Runtime {rt_new['name']} not found for role {conn['role']} "
+                              "— falling back to CREATE")
                         apply_runtime_create(dep["name"], rt_new, conn)
                         continue
                 apply_runtime_modification(mod, conn)
@@ -295,7 +297,7 @@ def apply_deployment_modifications(modified_deps, conn, errors):
             try:
                 if _has_som_api(rt):
                     if not runtime_exists(rt["name"], rt["database"], rt["schema"], conn):
-                        print(f"[orchestrate] Runtime {rt['name']} not found — skipping delete")
+                        print(f"[orchestrate] Runtime {rt['name']} not found for role {conn['role']} — skipping delete")
                         continue
                 else:
                     print(f"[orchestrate] Runtime {rt['name']} has explicit URL — skipping SOM API delete (NiFi cleanup only)")
@@ -436,6 +438,7 @@ def orchestrate(changes_path, config_path):
         changes = json.load(f)
 
     conn = get_conn()
+    log_session_identity(**conn)
     deployments = changes.get("deployments", {})
     errors = []
 
