@@ -32,7 +32,7 @@ import re
 import nipyapi
 
 from manage_controller_services import delete_controller_services, reconcile_controller_services
-from manage_flows import delete_flows, find_flow_pg_by_name, reconcile_flows, require_session, start_flow
+from manage_flows import delete_flows, find_flow_pg_by_name, reconcile_flows, require_session
 from manage_parameter_providers import (
     delete_parameter_providers, fetch_auto_provisioned_provider, reconcile_parameter_providers,
 )
@@ -83,7 +83,8 @@ def apply_flow(rt, flow_spec, pg_id, names):
     if flow_spec.get("service_bindings"):
         reconcile_service_bindings(flow_spec, rt.get("root_pg_controller_services") or [])
     if flow_spec.get("start"):
-        start_flow(pg_id, flow_spec["name"])
+        nipyapi.ci.start_flow(pg_id, strict=True)
+        print(f"[flow] '{flow_spec['name']}' started")
     elif "start" in flow_spec:
         nipyapi.ci.stop_flow(pg_id, disable_controllers=True)
         print(f"[flow] '{flow_spec['name']}' stopped")

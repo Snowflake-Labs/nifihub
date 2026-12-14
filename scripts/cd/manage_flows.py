@@ -101,48 +101,25 @@ def require_session(runtime_url):
         raise RuntimeError(f"NiFi is not connected to {nifi_api_url(runtime_url)}; refusing to apply")
 
 
-def list_flow_pgs():
-    """The process groups directly under root, which are the flows NiFi Hub manages."""
-    return nipyapi.canvas.get_flow("root").process_group_flow.flow.process_groups or []
-
-
 def find_flow_pg_by_name(pg_name):
-    """The flow process group with exactly this name, or None; several with the name raise."""
-    matches = [pg for pg in list_flow_pgs() if pg.component.name == pg_name]
-    if len(matches) > 1:
-        raise RuntimeError(f"Several process groups under root are named '{pg_name}'; rename them to be unique")
-    return matches[0] if matches else None
+    """The process group directly under root with exactly this name, or None; several with the name raise.
 
-
-def resolve_version(registry_client_id, bucket_id, flow_id, version_spec):
-    """Resolve a version spec to the actual version string.
-
-    If version_spec is 'latest', fetches all versions from the registry and
-    returns the version string of the most recent snapshot (by timestamp).
-    Otherwise returns version_spec unchanged.
+    The groups directly under root are the flows NiFi Hub manages.
     """
-    if version_spec != "latest":
-        return version_spec
-
-    result = nipyapi.versioning.list_git_registry_flow_versions(registry_client_id, bucket_id, flow_id)
-    snapshots = result.versioned_flow_snapshot_metadata_set or []
-    if not snapshots:
-        raise RuntimeError(
-            f"No versions found for flow '{flow_id}' in bucket '{bucket_id}'"
-        )
-    latest = max(
-        snapshots,
-        key=lambda s: s.versioned_flow_snapshot_metadata.timestamp,
+    return nipyapi.utils.resolve_entity(
+        pg_name,
+        lambda name, identifier_type, greedy: nipyapi.utils.filter_obj(
+            nipyapi.canvas.list_all_process_groups("root", descendants=False), name, identifier_type, greedy=greedy),
+        nipyapi.nifi.ProcessGroupEntity, strict="ambiguous", greedy=False, identifier_type="name",
     )
-    version = latest.versioned_flow_snapshot_metadata.version
-    print(f"[flow] Resolved 'latest' -> '{version}' for {bucket_id}/{flow_id}")
-    return version
 
 
 def reconcile_flows(flows, registry_client_name):
-    """Idempotent reconcile: create missing PGs, update version-mismatched PGs, skip up-to-date ones.
+    """Import missing flows and bring existing ones to their declared version.
 
-    Updating first reverts local changes, so the flow matches the registry version exactly.
+    "latest" is passed to nipyapi as no version, which resolves it. A flow that
+    must change version has its local changes reverted first, as NiFi requires;
+    a flow already at its version keeps them (service bindings are local changes).
     """
     rc = nipyapi.utils.resolve_entity(
         registry_client_name, nipyapi.versioning.get_registry_client,
@@ -151,46 +128,31 @@ def reconcile_flows(flows, registry_client_name):
 
     for flow_spec in flows:
         pg_name, bucket, flow_name = flow_spec["name"], flow_spec["bucket"], flow_spec["flow"]
-        desired_version = resolve_version(rc.id, bucket, flow_name, flow_spec["version"])
+        target = None if flow_spec["version"] == "latest" else str(flow_spec["version"])
+        label = target or "latest"
 
         pg = find_flow_pg_by_name(pg_name)
         if not pg:
             strategy = "REPLACE" if flow_spec.get("dedicated_parameter_context", False) else "KEEP_EXISTING"
-            print(f"[flow] Importing {bucket}/{flow_name} '{desired_version}' as '{pg_name}' (param context: {strategy})...")
+            print(f"[flow] Importing {bucket}/{flow_name} '{label}' as '{pg_name}' (param context: {strategy})...")
             root_id = nipyapi.canvas.get_root_pg_id()
             result = nipyapi.versioning.deploy_git_registry_flow(
                 rc.id, bucket, flow_name, root_id,
                 location=nipyapi.layout.suggest_pg_position(root_id),
-                version=desired_version, parameter_context_handling=strategy, name=pg_name,
+                version=target, parameter_context_handling=strategy, name=pg_name,
             )
             print(f"[flow] Imported '{pg_name}' (pg_id={result.id})")
             continue
 
         vci = pg.component.version_control_information
-        current_version = vci.version if vci else None
-        if current_version == desired_version:
-            print(f"[flow] '{pg_name}' already at '{desired_version}' -- no change")
-            continue
-        print(f"[flow] '{pg_name}' is at '{current_version}', reverting local changes and updating to '{desired_version}'...")
-        try:
-            nipyapi.versioning.revert_flow_ver(pg, wait=True)
-        except Exception as e:
-            print(f"[flow] Revert skipped or failed: {format_safe_exception(e)}")
-        nipyapi.versioning.update_git_flow_ver(pg.id, target_version=str(desired_version), identifier_type="id")
-        print(f"[flow] Updated '{pg_name}' to '{desired_version}'")
-
-
-def start_flow(pg_id, pg_name=""):
-    """Enable controller services in a PG then start all processors.
-
-    Raises if a service does not enable, rather than starting processors that need it.
-    """
-    label = pg_name or pg_id
-    print(f"[flow] Enabling controller services in '{label}'...")
-    nipyapi.canvas.schedule_all_controllers(pg_id, True, strict=True, include_ancestors=False)
-    print(f"[flow] Starting processors in '{label}'...")
-    nipyapi.canvas.schedule_process_group(pg_id, True)
-    print(f"[flow] '{label}' started")
+        before = vci.version if vci else None
+        nipyapi.versioning.update_git_flow_ver(
+            pg.id, target_version=target, identifier_type="id", revert_local_changes=True)
+        after = nipyapi.versioning.get_version_info(pg).version_control_information.version
+        if after == before:
+            print(f"[flow] '{pg_name}' already at '{after}' ({label}) -- no change")
+        else:
+            print(f"[flow] Updated '{pg_name}' from '{before}' to '{after}' ({label})")
 
 
 def delete_flows(flows):

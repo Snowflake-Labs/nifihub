@@ -37,7 +37,7 @@ import yaml
 from snowflake_sql import snow_sql
 from manage_eai import delete_runtime_eai
 from manage_runtime import delete_runtime, describe_runtime
-from manage_flows import list_flow_pgs, nifi_api_url, nifi_session
+from manage_flows import nifi_api_url, nifi_session
 
 
 def get_conn():
@@ -67,7 +67,7 @@ def get_runtime_url(database, schema, runtime_name, conn):
 def stop_all_flows(runtime_url, runtime_name):
     try:
         with nifi_session({"name": runtime_name}, runtime_url):
-            for pg in list_flow_pgs():
+            for pg in nipyapi.canvas.list_all_process_groups("root", descendants=False):
                 try:
                     nipyapi.ci.stop_flow(pg.id, disable_controllers=True)
                 except Exception as e:

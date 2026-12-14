@@ -145,13 +145,24 @@ def test_nifi_session_clears_connection_on_exit_even_after_error(import_cd_modul
         module.require_session("https://rt-a/nifi")
 
 
-def _root_flow(*process_groups):
-    return types.SimpleNamespace(
-        process_group_flow=types.SimpleNamespace(flow=types.SimpleNamespace(process_groups=list(process_groups))))
+def _flows(fake_nipyapi, *groups):
+    """Stub root's direct children with real ProcessGroupEntity models, so nipyapi's name filter runs."""
+    nifi = fake_nipyapi.nifi
+    entities = [
+        nifi.ProcessGroupEntity(id=pg_id, component=nifi.ProcessGroupDTO(id=pg_id, name=name),
+                                status=nifi.ProcessGroupStatusDTO(name=name))
+        for pg_id, name in groups
+    ]
+    fake_nipyapi.canvas.list_all_process_groups = lambda pg_id="root", descendants=True: (
+        entities if pg_id == "root" and descendants is False else pytest.fail("expected root's direct children"))
+    return entities
 
 
 def test_delete_flows_wraps_lookup_errors(import_cd_module, fake_nipyapi):
-    fake_nipyapi.canvas.get_flow = lambda pg_id="root": (_ for _ in ()).throw(_HeaderBodyOnlyError())
+    def unreachable(pg_id="root", descendants=True):
+        raise _HeaderBodyOnlyError()
+
+    fake_nipyapi.canvas.list_all_process_groups = unreachable
     module = _load_manage_flows(import_cd_module, fake_nipyapi)
 
     with pytest.raises(RuntimeError, match="Failed to locate process group 'Flow' for delete") as raised:
@@ -177,7 +188,7 @@ def test_delete_flows_wraps_refusal_without_leaking_response_details(import_cd_m
         calls.append((process_group, force))
         raise ApiError()
 
-    fake_nipyapi.canvas.get_flow = lambda pg_id="root": _root_flow(_entity("flow-pg", "Flow", "root", None))
+    _flows(fake_nipyapi, ("flow-pg", "Flow"))
     fake_nipyapi.canvas.delete_process_group = delete_process_group
     module = _load_manage_flows(import_cd_module, fake_nipyapi)
 
@@ -193,12 +204,11 @@ def test_delete_flows_wraps_refusal_without_leaking_response_details(import_cd_m
 
 
 def test_find_flow_pg_by_name_is_exact_and_rejects_duplicates(import_cd_module, fake_nipyapi):
-    groups = [_entity("a", "Flow", "root", None), _entity("b", "flow", "root", None)]
-    fake_nipyapi.canvas.get_flow = lambda pg_id="root": _root_flow(*groups)
+    _flows(fake_nipyapi, ("a", "Flow"), ("b", "flow"), ("c", "Flow Two"))
     module = _load_manage_flows(import_cd_module, fake_nipyapi)
 
     assert module.find_flow_pg_by_name("Flow").id == "a"
     assert module.find_flow_pg_by_name("FLOW") is None
-    groups.append(_entity("c", "Flow", "root", None))
-    with pytest.raises(RuntimeError, match="Several process groups under root are named 'Flow'"):
+    _flows(fake_nipyapi, ("a", "Flow"), ("d", "Flow"))
+    with pytest.raises(ValueError, match="Ambiguous: 'Flow' matched 2"):
         module.find_flow_pg_by_name("Flow")

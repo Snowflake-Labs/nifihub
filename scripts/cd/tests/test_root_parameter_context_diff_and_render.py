@@ -105,11 +105,12 @@ def _install_root_parameter_context_api(
     fake_nipyapi.parameters.list_all_parameter_contexts = lambda: list(list_contexts or [])
     fake_nipyapi.parameters.list_all_parameter_providers = lambda: []
     fake_nipyapi.versioning.list_registry_clients = lambda: types.SimpleNamespace(registries=[])
+    fake_nipyapi.canvas.list_all_process_groups = lambda pg_id="root", descendants=True: []
 
 
 def _describe_module_stubs():
     return {
-        "manage_flows": types.SimpleNamespace(list_flow_pgs=lambda: []),
+        
         "manage_controller_services": types.SimpleNamespace(list_root_pg_controller_services=lambda: []),
         "manage_service_bindings": types.SimpleNamespace(build_root_pg_service_uuid_to_name_map=lambda *_args, **_kwargs: {}, describe_flow_service_bindings=lambda *_args, **_kwargs: []),
         "manage_parameter_providers": types.SimpleNamespace(),

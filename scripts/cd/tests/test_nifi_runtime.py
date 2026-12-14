@@ -48,8 +48,7 @@ def _load(import_cd_module, calls, session_error=None, missing_pg=None):
             delete_flows=lambda flows: calls.append(("delete_flows", [f["name"] for f in flows])),
             find_flow_pg_by_name=find_flow_pg_by_name,
             reconcile_flows=lambda flows, registry: calls.append(("version", flows[0]["name"], registry)),
-            require_session=require_session,
-            start_flow=lambda pg_id, name="": calls.append(("start", name))),
+            require_session=require_session),
         "manage_parameter_providers": types.SimpleNamespace(
             delete_parameter_providers=lambda specs: calls.append(("delete_providers", [s["name"] for s in specs])),
             fetch_auto_provisioned_provider=fetch_auto_provisioned_provider,
@@ -95,6 +94,8 @@ REMOVED = {
 
 def test_apply_nifi_runs_the_fixed_order(fake_nipyapi, import_cd_module):
     calls = []
+    fake_nipyapi.ci.start_flow = lambda process_group_id=None, enable_controllers=True, strict=None: calls.append(
+        ("start", process_group_id, strict))
     fake_nipyapi.ci.stop_flow = lambda process_group_id=None, disable_controllers=None: calls.append(
         ("stop", process_group_id))
     fake_nipyapi.versioning.delete_registry_client = lambda client, **kw: calls.append(("delete_registry", client.id))
@@ -116,7 +117,7 @@ def test_apply_nifi_runs_the_fixed_order(fake_nipyapi, import_cd_module):
         ("version", "Flow A", "nifihub"),
         ("parameters", "Flow A", ["Declared POSTGRES", "Auto POSTGRES"]),
         ("bindings", "Flow A"),
-        ("start", "Flow A"),
+        ("start", "pg-Flow A", True),
         ("version", "Flow B", "other"),
         ("stop", "pg-Flow B"),
         ("delete_services", ["Old CS"]),
@@ -145,12 +146,14 @@ def test_flow_missing_after_import_fails_before_its_parameters(fake_nipyapi, imp
 
 def test_apply_flow_without_declarations_only_sets_run_state(fake_nipyapi, import_cd_module):
     calls = []
+    fake_nipyapi.ci.start_flow = lambda process_group_id=None, enable_controllers=True, strict=None: calls.append(
+        ("start", process_group_id, strict))
     module = _load(import_cd_module, calls)
 
     module.apply_flow({}, {"name": "Plain", "start": True}, "pg-1", ["Auto POSTGRES"])
     module.apply_flow({}, {"name": "Untouched"}, "pg-2", [])
 
-    assert calls == [("start", "Plain")]
+    assert calls == [("start", "pg-1", True)]
 
 
 def test_remove_runtime_nifi_requires_the_session_then_deletes(fake_nipyapi, import_cd_module):

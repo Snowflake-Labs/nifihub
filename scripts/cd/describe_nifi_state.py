@@ -18,7 +18,6 @@ import sys
 
 import nipyapi
 
-from manage_flows import list_flow_pgs
 from manage_controller_services import list_root_pg_controller_services
 from manage_service_bindings import build_root_pg_service_uuid_to_name_map, describe_flow_service_bindings
 from safe_exceptions import format_safe_exception
@@ -325,7 +324,7 @@ def describe_nifi_state(desired_flows=None, desired_root_parameter_context=None)
             "properties": _clean_properties(rc.component.properties),
         })
 
-    process_groups = list_flow_pgs()
+    process_groups = nipyapi.canvas.list_all_process_groups("root", descendants=False)
     flows = []
     parameters = {}
     desired_flows_by_name = {

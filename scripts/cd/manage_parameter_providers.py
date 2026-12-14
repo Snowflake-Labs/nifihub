@@ -109,22 +109,6 @@ def fetch_auto_provisioned_provider(sensitive_pattern=".*"):
     return _fetch_and_apply(pp, sensitive_pattern)
 
 
-def _remove_provided_contexts_from_inheritance(pp):
-    """Remove the provider's contexts from every other context that inherits them."""
-    provided_ids = {ref.id for ref in (pp.component.referencing_parameter_contexts or [])}
-    if not provided_ids:
-        return
-    for ctx in nipyapi.parameters.list_all_parameter_contexts() or []:
-        if ctx.id in provided_ids:
-            continue
-        inherited = [ref for ref in (ctx.component.inherited_parameter_contexts or []) if ref.id in provided_ids]
-        if inherited:
-            nipyapi.parameters.set_inherited_parameter_contexts(ctx, [ref.id for ref in inherited], mode="remove",
-                                                                identifier_type="id")
-            names = [getattr(ref.component, "name", None) or ref.id for ref in inherited]
-            print(f"[pp] Removed {names} from the inheritance of '{ctx.component.name}'")
-
-
 def delete_parameter_providers(pp_specs):
     """Delete providers and the contexts they provide; a missing provider counts as deleted.
 
@@ -138,6 +122,6 @@ def delete_parameter_providers(pp_specs):
         if not pp:
             print(f"[pp] '{name}' not found, nothing to delete")
             continue
-        _remove_provided_contexts_from_inheritance(pp)
-        nipyapi.parameters.delete_parameter_provider(pp.id, delete_contexts=True, identifier_type="id")
+        nipyapi.parameters.delete_parameter_provider(
+            pp.id, delete_contexts=True, identifier_type="id", detach_inheritors=True)
         print(f"[pp] Deleted '{name}' and its provided contexts")
