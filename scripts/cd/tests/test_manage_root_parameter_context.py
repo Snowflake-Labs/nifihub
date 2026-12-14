@@ -147,15 +147,19 @@ class _Harness:
     def update_parameter_context(self, context):
         return self._submit(context.id, context.component)
 
-    def set_inherited_parameter_contexts(self, context, names, mode="replace", greedy=True, identifier_type="auto"):
-        assert (mode, greedy, identifier_type) == ("append", False, "name")
+    def set_inherited_parameter_contexts(self, context, names, mode="replace", greedy=True, identifier_type="auto",
+                                         skip_unchanged=False):
+        # Mirrors nipyapi: append adds contexts not already inherited; skip_unchanged returns None, no update
+        assert (mode, greedy, identifier_type, skip_unchanged) == ("append", False, "name", True)
         by_name = {pc.component.name: pc for pc in self.parameter_contexts.values()}
         current = self.parameter_contexts[context.id]
-        references = list(current.component.inherited_parameter_contexts or []) + [
-            _parameter_context_ref(by_name[name].id, name) for name in names
-        ]
+        existing = list(current.component.inherited_parameter_contexts or [])
+        present = {ref.id for ref in existing}
+        added = [_parameter_context_ref(by_name[n].id, n) for n in names if by_name[n].id not in present]
+        if not added:
+            return None
         component = types.SimpleNamespace(
-            id=context.id, name=current.component.name, parameters=[], inherited_parameter_contexts=references,
+            id=context.id, name=current.component.name, parameters=[], inherited_parameter_contexts=existing + added,
         )
         return self._submit(context.id, component)
 

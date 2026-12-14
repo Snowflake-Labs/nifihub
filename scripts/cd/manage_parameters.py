@@ -49,16 +49,12 @@ def resolve_value(value):
 
 
 def append_inherited_contexts(context_id, context_names):
-    """Add contexts to the end of a context's inheritance; contexts already inherited are skipped."""
+    """Add contexts, by name, to the end of a context's inheritance; no update when all are already there."""
     pc = nipyapi.parameters.get_parameter_context(context_id, identifier_type="id")
-    inherited = {ref.component.name for ref in (pc.component.inherited_parameter_contexts or [])}
-    missing = [name for name in context_names if name not in inherited]
-    if not missing:
-        return
-    nipyapi.parameters.set_inherited_parameter_contexts(
-        pc, missing, mode="append", greedy=False, identifier_type="name"
-    )
-    print(f"[params] Added inherited contexts {missing} to '{pc.component.name}'")
+    if nipyapi.parameters.set_inherited_parameter_contexts(
+        pc, context_names, mode="append", greedy=False, identifier_type="name", skip_unchanged=True
+    ):
+        print(f"[params] Inherited contexts of '{pc.component.name}' now include {list(context_names)}")
 
 
 def apply_parameter_plan(plan, label):
