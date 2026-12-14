@@ -14,8 +14,12 @@
 # limitations under the License.
 
 #!/usr/bin/env python3
+import contextlib
+import os
+
 import nipyapi
 
+from manage_parameters import resolve_value
 from safe_exceptions import format_safe_exception
 
 
@@ -50,6 +54,51 @@ def configure_nifi(runtime_url, pat=None, nifi_auth=None):
     elif pat:
         config["nifi_bearer_token"] = pat
     nipyapi.profiles.switch(config)
+
+
+def nifi_auth(rt):
+    """The runtime's nifi_auth with secrets and vars resolved, or None to use NIFI_RUNTIME_PAT."""
+    auth = rt.get("nifi_auth")
+    if not auth:
+        return None
+    return {
+        "type": auth["type"],
+        "username": resolve_value(auth["username"]),
+        "password": resolve_value(auth["password"]),
+        "verify_ssl": auth.get("verify_ssl", True),
+    }
+
+
+def _disconnect():
+    nipyapi.security.reset_service_connections()
+    nipyapi.config.nifi_config.host = None
+
+
+@contextlib.contextmanager
+def nifi_session(rt, runtime_url, pat=None):
+    """Connect nipyapi to one runtime for the duration of the block.
+
+    nipyapi holds a single global connection, so all NiFi work for a runtime
+    runs inside its session. On exit the connection is cleared: a NiFi call made
+    outside any session fails rather than reaching the last runtime used.
+    The token is pat, else NIFI_RUNTIME_PAT; rt's nifi_auth, when set, wins.
+    """
+    label = rt.get("name") or runtime_url
+    try:
+        configure_nifi(runtime_url, pat=pat or os.environ.get("NIFI_RUNTIME_PAT", ""), nifi_auth=nifi_auth(rt))
+    except Exception as exc:
+        _disconnect()
+        raise RuntimeError(f"Failed to connect to NiFi for '{label}': {format_safe_exception(exc)}") from None
+    try:
+        yield
+    finally:
+        _disconnect()
+
+
+def require_session(runtime_url):
+    """Raise unless nipyapi is connected to runtime_url."""
+    if nipyapi.config.nifi_config.host != nifi_api_url(runtime_url):
+        raise RuntimeError(f"NiFi is not connected to {nifi_api_url(runtime_url)}; refusing to apply")
 
 
 def list_flow_pgs():
@@ -90,12 +139,11 @@ def resolve_version(registry_client_id, bucket_id, flow_id, version_spec):
     return version
 
 
-def reconcile_flows(flows, registry_client_name, runtime_url, nifi_pat, nifi_auth=None):
+def reconcile_flows(flows, registry_client_name):
     """Idempotent reconcile: create missing PGs, update version-mismatched PGs, skip up-to-date ones.
 
     Updating first reverts local changes, so the flow matches the registry version exactly.
     """
-    configure_nifi(runtime_url, pat=nifi_pat, nifi_auth=nifi_auth)
     rc = nipyapi.utils.resolve_entity(
         registry_client_name, nipyapi.versioning.get_registry_client,
         nipyapi.nifi.FlowRegistryClientEntity, greedy=False, identifier_type="name",
@@ -145,15 +193,8 @@ def start_flow(pg_id, pg_name=""):
     print(f"[flow] '{label}' started")
 
 
-def delete_flows(flows, registry_client_name, runtime_url, nifi_pat, nifi_auth=None):
+def delete_flows(flows):
     """Delete process groups for flows that were removed from config."""
-    try:
-        configure_nifi(runtime_url, pat=nifi_pat, nifi_auth=nifi_auth)
-    except Exception as exc:
-        raise RuntimeError(
-            f"Failed to configure NiFi client for flow delete: {format_safe_exception(exc)}"
-        ) from None
-
     for flow_spec in flows:
         pg_name = flow_spec["name"]
         try:

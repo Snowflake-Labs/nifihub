@@ -20,7 +20,7 @@ from collections import defaultdict
 import nipyapi
 
 from manage_controller_services import list_root_pg_controller_services
-from manage_flows import configure_nifi, find_flow_pg_by_name
+from manage_flows import find_flow_pg_by_name
 from safe_exceptions import format_safe_exception
 
 
@@ -279,7 +279,7 @@ def describe_flow_service_bindings(flow_pg_id, flow_name, binding_specs, root_pg
     return described
 
 
-def reconcile_service_bindings(flow_spec, root_pg_controller_service_specs, runtime_url, nifi_pat, nifi_auth=None):
+def reconcile_service_bindings(flow_spec, root_pg_controller_service_specs):
     """Bind flow components to root process group services; returns whether anything changed.
 
     Every binding is checked before anything is written. When something must
@@ -294,7 +294,6 @@ def reconcile_service_bindings(flow_spec, root_pg_controller_service_specs, runt
     if "start" not in flow_spec:
         raise RuntimeError(f"Flow '{flow_name}' declares service_bindings and must explicitly set start")
 
-    configure_nifi(runtime_url, pat=nifi_pat, nifi_auth=nifi_auth)
     pg = find_flow_pg_by_name(flow_name)
     if not pg:
         raise RuntimeError(f"Flow process group '{flow_name}' was not found")

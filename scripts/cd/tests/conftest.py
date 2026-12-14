@@ -36,6 +36,7 @@ import pytest
 
 
 SCRIPTS_CD_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+SCRIPTS_CI_DIR = os.path.abspath(os.path.join(SCRIPTS_CD_DIR, "..", "ci"))
 
 if SCRIPTS_CD_DIR not in sys.path:
     sys.path.insert(0, SCRIPTS_CD_DIR)
@@ -112,12 +113,18 @@ def cd_sys_path(monkeypatch):
 
 @pytest.fixture
 def import_cd_module(monkeypatch):
+    """Import a NiFi Hub module fresh, with stub_modules in place of the named modules.
+
+    Every cached NiFi Hub module is dropped first, so the module and its
+    NiFi Hub imports bind to this test's nipyapi stub, not an earlier test's.
+    """
     def _import(module_name, stub_modules=None):
+        for name, module in list(sys.modules.items()):
+            path = getattr(module, "__file__", None) or ""
+            if os.path.dirname(os.path.abspath(path)) in (SCRIPTS_CD_DIR, SCRIPTS_CI_DIR):
+                monkeypatch.delitem(sys.modules, name)
         for name, module in (stub_modules or {}).items():
             monkeypatch.setitem(sys.modules, name, module)
-        for existing in list(sys.modules):
-            if existing == module_name or existing.startswith(f"{module_name}."):
-                sys.modules.pop(existing, None)
         return importlib.import_module(module_name)
 
     return _import

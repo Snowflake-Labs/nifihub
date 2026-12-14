@@ -18,7 +18,6 @@ import re
 
 import nipyapi
 
-from manage_flows import configure_nifi
 
 
 def _build_cs_map():
@@ -81,8 +80,7 @@ def reconcile_parameter_provider(pp_spec):
     return _fetch_and_apply(pp, sensitive_pattern)
 
 
-def reconcile_parameter_providers(pp_specs, runtime_url, nifi_pat, nifi_auth=None):
-    configure_nifi(runtime_url, pat=nifi_pat, nifi_auth=nifi_auth)
+def reconcile_parameter_providers(pp_specs):
     all_context_names = []
     for pp_spec in pp_specs:
         names = reconcile_parameter_provider(pp_spec)
@@ -127,14 +125,13 @@ def _remove_provided_contexts_from_inheritance(pp):
             print(f"[pp] Removed {names} from the inheritance of '{ctx.component.name}'")
 
 
-def delete_parameter_providers(pp_specs, runtime_url, nifi_pat, nifi_auth=None):
+def delete_parameter_providers(pp_specs):
     """Delete providers and the contexts they provide; a missing provider counts as deleted.
 
     The provided contexts are first removed from any inheritance (such as the
     root context). A provided context still bound to a process group is refused
     and nothing is deleted for that provider.
     """
-    configure_nifi(runtime_url, pat=nifi_pat, nifi_auth=nifi_auth)
     for pp_spec in pp_specs:
         name = pp_spec["name"]
         pp = find_parameter_provider(name)

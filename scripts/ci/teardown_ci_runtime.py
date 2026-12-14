@@ -37,7 +37,7 @@ import yaml
 from manage_deployment import snow_sql
 from manage_eai import delete_runtime_eai
 from manage_runtime import delete_runtime, describe_runtime
-from manage_flows import configure_nifi, list_flow_pgs, nifi_api_url
+from manage_flows import list_flow_pgs, nifi_api_url, nifi_session
 
 
 def get_conn():
@@ -64,14 +64,14 @@ def get_runtime_url(database, schema, runtime_name, conn):
     return nifi_api_url(server_url) if server_url else ""
 
 
-def stop_all_flows(runtime_url, nifi_pat):
+def stop_all_flows(runtime_url, runtime_name):
     try:
-        configure_nifi(runtime_url, nifi_pat)
-        for pg in list_flow_pgs():
-            try:
-                nipyapi.ci.stop_flow(pg.id, disable_controllers=True)
-            except Exception as e:
-                print(f"[ci] Could not stop PG '{pg.component.name}': {e}", file=sys.stderr)
+        with nifi_session({"name": runtime_name}, runtime_url):
+            for pg in list_flow_pgs():
+                try:
+                    nipyapi.ci.stop_flow(pg.id, disable_controllers=True)
+                except Exception as e:
+                    print(f"[ci] Could not stop PG '{pg.component.name}': {e}", file=sys.stderr)
     except Exception as e:
         print(f"[ci] Could not list/stop flows: {e}", file=sys.stderr)
 
@@ -91,7 +91,7 @@ def teardown(config_path, runtime_name):
     if runtime_url:
         nifi_pat = os.environ.get("NIFI_RUNTIME_PAT", "")
         if nifi_pat:
-            stop_all_flows(runtime_url, nifi_pat)
+            stop_all_flows(runtime_url, runtime_name)
 
     try:
         delete_runtime(runtime_name, database, schema, **conn)

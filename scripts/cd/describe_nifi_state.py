@@ -14,12 +14,11 @@
 # limitations under the License.
 
 #!/usr/bin/env python3
-import os
 import sys
 
 import nipyapi
 
-from manage_flows import configure_nifi, list_flow_pgs
+from manage_flows import list_flow_pgs
 from manage_controller_services import list_root_pg_controller_services
 from manage_service_bindings import build_root_pg_service_uuid_to_name_map, describe_flow_service_bindings
 from safe_exceptions import format_safe_exception
@@ -282,8 +281,7 @@ def get_flow_parameters(pg_id):
     }
 
 
-def describe_nifi_state(runtime_url, pat=None, nifi_auth=None, desired_flows=None, desired_root_parameter_context=None):
-    configure_nifi(runtime_url, pat=pat, nifi_auth=nifi_auth)
+def describe_nifi_state(desired_flows=None, desired_root_parameter_context=None):
 
     registries = nipyapi.versioning.list_registry_clients().registries or []
     reg_id_map = _registry_id_to_name(registries)
@@ -386,21 +384,3 @@ def describe_nifi_state(runtime_url, pat=None, nifi_auth=None, desired_flows=Non
         "parameters": parameters,
         "root_parameter_context": _describe_root_parameter_context(desired_root_parameter_context),
     }
-
-
-def main():
-    if len(sys.argv) < 3:
-        print("Usage: describe_nifi_state.py <runtime_url> <pat>", file=sys.stderr)
-        sys.exit(1)
-
-    runtime_url = sys.argv[1]
-    pat = sys.argv[2] if len(sys.argv) > 2 else os.environ.get("NIFI_RUNTIME_PAT", "")
-
-    import json
-    state = describe_nifi_state(runtime_url, pat)
-    json.dump(state, sys.stdout, indent=2)
-    print()
-
-
-if __name__ == "__main__":
-    main()

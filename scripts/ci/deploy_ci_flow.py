@@ -29,7 +29,6 @@ Usage:
 """
 import argparse
 import os
-import re
 import sys
 import tempfile
 
@@ -40,9 +39,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "cd"))
 import nipyapi
 import yaml
 
-from manage_flows import configure_nifi, start_flow
-from manage_parameters import reconcile_flow_parameter_state, resolve_value
-from manage_parameter_providers import reconcile_parameter_providers, fetch_auto_provisioned_provider
+from manage_flows import nifi_session
+from nifi_runtime import apply_flow, provider_context_names
 
 
 def resolve_nar_url(url):
@@ -113,17 +111,13 @@ def download_nar(url):
 
 
 def upload_nars(nar_urls):
-    if not nar_urls:
-        return
-    for url in nar_urls:
-        resolved = resolve_nar_url(url)
-        local_path, filename = download_nar(resolved)
+    for url in nar_urls or []:
+        local_path, filename = download_nar(resolve_nar_url(url))
         try:
-            print(f"[ci-deploy] Uploading NAR {filename} to runtime...", file=sys.stderr)
             with open(local_path, "rb") as f:
-                body = f.read()
-            nipyapi.extensions.upload_nar(file_bytes=body, filename=filename, timeout=150)
-            print(f"[ci-deploy] NAR {filename} installed successfully", file=sys.stderr)
+                nar = nipyapi.extensions.upload_nar(file_bytes=f.read(), filename=filename, timeout=150,
+                                                    skip_existing=True)
+            print(f"[ci-deploy] NAR {filename} installed ({nar.identifier})", file=sys.stderr)
         finally:
             os.unlink(local_path)
 
@@ -132,49 +126,19 @@ def deploy(flow_path, config_path, runtime_url, pat):
     with open(config_path) as f:
         config = yaml.safe_load(f)
 
-    nifi_auth_cfg = config.get("nifi_auth")
-    nifi_auth = None
-    if nifi_auth_cfg and nifi_auth_cfg.get("type") == "username_password":
-        nifi_auth = {
-            "type": "username_password",
-            "username": resolve_value(nifi_auth_cfg["username"]),
-            "password": resolve_value(nifi_auth_cfg["password"]),
-            "verify_ssl": nifi_auth_cfg.get("verify_ssl", True),
+    with nifi_session(config, runtime_url, pat=pat):
+        upload_nars(config.get("nars"))
+        imported = nipyapi.ci.import_flow_definition(file_path=flow_path)
+        pg_id, group_name = imported["process_group_id"], imported["process_group_name"]
+        print(f"[ci-deploy] Uploaded '{group_name}': {pg_id}", file=sys.stderr)
+        flow_spec = {
+            **(config.get("flow") or {}),
+            "name": group_name,
+            "provided_parameter_contexts": config.get("provided_parameter_contexts"),
+            "start": True,
         }
-
-    configure_nifi(runtime_url, pat=pat, nifi_auth=nifi_auth)
-
-    nar_urls = config.get("nars", [])
-    upload_nars(nar_urls)
-
-    imported = nipyapi.ci.import_flow_definition(file_path=flow_path)
-    pg_id, group_name = imported["process_group_id"], imported["process_group_name"]
-    print(f"[ci-deploy] Uploaded '{group_name}': {pg_id}", file=sys.stderr)
-
-    providers = config.get("parameter_providers", [])
-    provider_context_names = []
-    if providers:
-        provider_context_names = reconcile_parameter_providers(providers, runtime_url, pat, nifi_auth=nifi_auth)
-
-    sensitive_pattern = config.get("sensitive_param_pattern", ".*")
-    auto_names = fetch_auto_provisioned_provider(sensitive_pattern=sensitive_pattern)
-    if auto_names:
-        provider_context_names.extend(auto_names)
-
-    pattern = config.get("provided_parameter_contexts")
-    flow_config = config.get("flow", {})
-    reconcile_flow_parameter_state(
-        pg_id,
-        group_name,
-        parameters=flow_config.get("parameters"),
-        overrides=flow_config.get("parameter_overrides"),
-        assets=flow_config.get("assets"),
-        inherit=[n for n in provider_context_names if pattern and re.fullmatch(pattern, n)],
-    )
-
-    print(f"[ci-deploy] Starting flow '{group_name}'...", file=sys.stderr)
-    start_flow(pg_id, group_name)
-    print(f"[ci-deploy] Flow started successfully", file=sys.stderr)
+        apply_flow(config, flow_spec, pg_id, provider_context_names(config))
+        print("[ci-deploy] Flow started successfully", file=sys.stderr)
 
     return pg_id
 

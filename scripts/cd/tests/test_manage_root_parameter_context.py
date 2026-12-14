@@ -379,8 +379,6 @@ def test_reconcile_root_parameter_context_creates_context_parameter_and_binding_
 
     module.reconcile_root_parameter_context(
         {"assets": [_asset_spec()]},
-        runtime_url="https://example.invalid/nifi-api",
-        nifi_pat="token",
     )
 
     assert harness.created_parameter_contexts == ["Root Parameter Context"]
@@ -411,8 +409,6 @@ def test_reconcile_root_parameter_context_uses_existing_direct_context_and_skips
 
     module.reconcile_root_parameter_context(
         {"assets": [_asset_spec()]},
-        runtime_url="https://example.invalid/nifi-api",
-        nifi_pat="token",
     )
 
     assert harness.created_parameter_contexts == []
@@ -431,8 +427,6 @@ def test_reconcile_root_parameter_context_reuses_exact_name_context_and_attaches
 
     module.reconcile_root_parameter_context(
         {"assets": [_asset_spec()]},
-        runtime_url="https://example.invalid/nifi-api",
-        nifi_pat="token",
     )
 
     assert harness.created_parameter_contexts == []
@@ -461,8 +455,6 @@ def test_reconcile_root_parameter_context_rejects_incompatible_asset_parameter_b
     with pytest.raises(RuntimeError, match=pattern):
         module.reconcile_root_parameter_context(
             {"assets": [_asset_spec()]},
-            runtime_url="https://example.invalid/nifi-api",
-            nifi_pat="token",
         )
 
     assert harness.create_asset_calls == []
@@ -485,8 +477,6 @@ def test_reconcile_root_parameter_context_rejects_duplicate_or_overlapping_decla
     with pytest.raises(RuntimeError, match=pattern):
         module.reconcile_root_parameter_context(
             spec,
-            runtime_url="https://example.invalid/nifi-api",
-            nifi_pat="token",
         )
 
     assert harness.created_parameter_contexts == []
@@ -506,8 +496,6 @@ def test_reconcile_root_parameter_context_reuploads_missing_content(fake_nipyapi
 
     module.reconcile_root_parameter_context(
         {"assets": [_asset_spec()]},
-        runtime_url="https://example.invalid/nifi-api",
-        nifi_pat="token",
     )
 
     parameter = {entity.parameter.name: entity.parameter for entity in harness.parameter_contexts[context.id].component.parameters}["Database Driver"]
@@ -531,8 +519,6 @@ def test_reconcile_root_parameter_context_adds_inheritance_additively_and_preser
 
     module.reconcile_root_parameter_context(
         {"provided_parameter_contexts": ".*POSTGRES|Base"},
-        runtime_url="https://example.invalid/nifi-api",
-        nifi_pat="token",
         provider_context_names=["Base", "Provider POSTGRES"],
     )
 
@@ -555,8 +541,6 @@ def test_reconcile_root_parameter_context_logs_no_inheritance_match_and_continue
 
     module.reconcile_root_parameter_context(
         {"provided_parameter_contexts": "NO_MATCH.*"},
-        runtime_url="https://example.invalid/nifi-api",
-        nifi_pat="token",
         provider_context_names=["Provider POSTGRES"],
     )
 
@@ -575,8 +559,6 @@ def test_reconcile_root_parameter_context_creates_direct_parameter(fake_nipyapi,
 
     module.reconcile_root_parameter_context(
         {"parameters": {"Shared Query Timeout": "30 sec"}},
-        runtime_url="https://example.invalid/nifi-api",
-        nifi_pat="token",
     )
 
     parameter = {entity.parameter.name: entity.parameter for entity in harness.parameter_contexts[root_context.id].component.parameters}["Shared Query Timeout"]
@@ -603,8 +585,6 @@ def test_reconcile_root_parameter_context_updates_and_clears_direct_parameters_i
 
     module.reconcile_root_parameter_context(
         {"parameters": {"Keep": "same", "Change": "new", "Clear": None, "New": "created"}},
-        runtime_url="https://example.invalid/nifi-api",
-        nifi_pat="token",
     )
 
     assert len(harness.submit_bodies) == 1
@@ -633,8 +613,6 @@ def test_reconcile_root_parameter_context_skips_idempotent_parameters(fake_nipya
 
     module.reconcile_root_parameter_context(
         {"parameters": {"Shared Query Timeout": "30 sec"}},
-        runtime_url="https://example.invalid/nifi-api",
-        nifi_pat="token",
     )
 
     assert harness.submit_bodies == []
@@ -652,8 +630,6 @@ def test_reconcile_root_parameter_context_resolves_github_vars(fake_nipyapi, imp
 
     module.reconcile_root_parameter_context(
         {"parameters": {"Shared Query Timeout": "${{ vars.QUERY_TIMEOUT }}"}},
-        runtime_url="https://example.invalid/nifi-api",
-        nifi_pat="token",
     )
 
     parameter = {entity.parameter.name: entity.parameter for entity in harness.parameter_contexts[root_context.id].component.parameters}["Shared Query Timeout"]
@@ -675,8 +651,6 @@ def test_reconcile_root_parameter_context_rejects_github_secret_refs_in_direct_p
     ):
         module.reconcile_root_parameter_context(
             {"parameters": {"Shared Query Timeout": "${{ secrets.QUERY_TIMEOUT }}"}},
-            runtime_url="https://example.invalid/nifi-api",
-            nifi_pat="token",
         )
 
     assert harness.submit_bodies == []
@@ -701,8 +675,6 @@ def test_reconcile_root_parameter_context_rejects_sensitive_or_asset_bound_param
     with pytest.raises(RuntimeError, match=pattern):
         module.reconcile_root_parameter_context(
             {"parameters": {"Shared Query Timeout": "45 sec"}},
-            runtime_url="https://example.invalid/nifi-api",
-            nifi_pat="token",
         )
 
     assert harness.submit_bodies == []
@@ -733,8 +705,6 @@ def test_reconcile_root_parameter_context_inherits_uploads_then_sends_one_update
             "parameters": {"Shared Query Timeout": "30 sec"},
             "assets": [_asset_spec()],
         },
-        runtime_url="https://example.invalid/nifi-api",
-        nifi_pat="token",
         provider_context_names=["Provider POSTGRES"],
     )
 
@@ -789,8 +759,6 @@ def test_root_parameter_context_updates_do_not_resend_masked_sensitive_parameter
 
     module.reconcile_root_parameter_context(
         spec,
-        runtime_url="https://example.invalid/nifi-api",
-        nifi_pat="token",
         provider_context_names=provider_context_names,
     )
 
@@ -808,8 +776,8 @@ def test_reconcile_root_parameter_context_absent_spec_is_noop(fake_nipyapi, impo
     harness.install(fake_nipyapi)
     module, _assets_module = _load_root_module(import_cd_module)
 
-    module.reconcile_root_parameter_context({}, runtime_url="https://example.invalid/nifi-api", nifi_pat="token")
-    module.reconcile_root_parameter_context(None, runtime_url="https://example.invalid/nifi-api", nifi_pat="token")
+    module.reconcile_root_parameter_context({})
+    module.reconcile_root_parameter_context(None)
 
     assert harness.created_parameter_contexts == []
     assert harness.update_process_group_calls == []

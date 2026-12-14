@@ -16,7 +16,6 @@
 #!/usr/bin/env python3
 import nipyapi
 
-from manage_flows import configure_nifi
 from manage_parameters import resolve_value
 
 
@@ -39,7 +38,7 @@ def _find(name, root_pg):
     )
 
 
-def reconcile_controller_services(services, runtime_url, nifi_pat, nifi_auth=None, root_pg=False):
+def reconcile_controller_services(services, root_pg=False):
     """Create missing services, write changed properties, and enable them.
 
     root_pg: services live in the root process group, else at controller level.
@@ -51,7 +50,6 @@ def reconcile_controller_services(services, runtime_url, nifi_pat, nifi_auth=Non
         {**spec, "properties": {k: resolve_value(v) for k, v in (spec.get("properties") or {}).items()}}
         for spec in services
     ]
-    configure_nifi(runtime_url, pat=nifi_pat, nifi_auth=nifi_auth)
     label = "root-pg-cs" if root_pg else "cs"
     root = nipyapi.canvas.get_process_group(nipyapi.canvas.get_root_pg_id(), "id") if root_pg else None
     for spec in resolved:
@@ -63,9 +61,8 @@ def reconcile_controller_services(services, runtime_url, nifi_pat, nifi_auth=Non
         print(f"[{label}] '{cs.component.name}' {cs.component.state} (id={cs.id}, revision={cs.revision.version})")
 
 
-def delete_controller_services(services, runtime_url, nifi_pat, nifi_auth=None, root_pg=False):
+def delete_controller_services(services, root_pg=False):
     """Disable and delete services; a service that does not exist counts as deleted."""
-    configure_nifi(runtime_url, pat=nifi_pat, nifi_auth=nifi_auth)
     label = "root-pg-cs" if root_pg else "cs"
     for spec in services:
         cs = _find(spec["name"], root_pg)

@@ -16,8 +16,6 @@
 #!/usr/bin/env python3
 import nipyapi
 
-from manage_flows import configure_nifi
-
 
 def find_registry_client(name):
     """The registry client with exactly this name, or None; several with the name raise."""
@@ -42,8 +40,8 @@ def _resolve_type(type_override):
     raise RuntimeError("Git-based Flow Registry Client type not found on runtime")
 
 
-def setup(name, properties, runtime_url, nifi_pat, type_override=None, nifi_auth=None):
-    """Provision or update a Flow Registry Client on the given runtime.
+def setup(name, properties, type_override=None):
+    """Provision or update a Flow Registry Client on the connected runtime.
 
     Config is the source of truth: properties it no longer sets are cleared (NiFi
     ignores None for required properties). NiFi cannot change a client's type, so
@@ -53,12 +51,8 @@ def setup(name, properties, runtime_url, nifi_pat, type_override=None, nifi_auth
         name: Registry client name in NiFi.
         properties: Dict of key-value properties for the API (sensitive values
             such as PAT must be injected by the caller before passing here).
-        runtime_url: NiFi runtime base URL.
-        nifi_pat: Bearer token for NiFi API authentication.
         type_override: Optional fully-qualified Java type. Auto-detected if None.
-        nifi_auth: Optional nifi_auth dict for username/password auth.
     """
-    configure_nifi(runtime_url, pat=nifi_pat, nifi_auth=nifi_auth)
     desired_type = _resolve_type(type_override)
     existing = find_registry_client(name)
     if existing and existing.component.type != desired_type:

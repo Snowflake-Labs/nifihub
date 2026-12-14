@@ -16,8 +16,9 @@
 #!/usr/bin/env python3
 """Provision an ephemeral CI runtime from a test YAML configuration.
 
-Creates network rules, EAI, runtime, waits for ACTIVE, then sets up
-flow registries, controller services, and parameter providers.
+Creates network rules, EAI and the runtime, then applies the config's flow
+registries, controller services, parameter providers (including the
+auto-provisioned one) and any root parameter context and root services.
 
 Outputs the runtime URL to stdout for use by subsequent steps.
 
@@ -27,7 +28,6 @@ Usage:
         --runtime-name CI_POSTGRES_CDC_DEMO_114_12345
 """
 import argparse
-import json
 import os
 import sys
 
@@ -37,12 +37,9 @@ import yaml
 
 from manage_deployment import snow_sql
 from manage_eai import create_runtime_eai
-from manage_runtime import create_runtime, describe_runtime
-from manage_parameters import resolve_value
-from setup_registry_client import setup as setup_registry
-from manage_flows import configure_nifi, nifi_api_url
-from manage_controller_services import reconcile_controller_services
-from manage_parameter_providers import reconcile_parameter_providers
+from manage_runtime import create_runtime
+from manage_flows import nifi_api_url, nifi_session
+from nifi_runtime import apply_runtime_nifi
 
 
 def get_conn():
@@ -103,23 +100,8 @@ def provision(config_path, runtime_name):
 
     print(f"[ci] Runtime URL: {runtime_url}", file=sys.stderr)
 
-    nifi_pat = os.environ["NIFI_RUNTIME_PAT"]
-    configure_nifi(runtime_url, nifi_pat)
-
-    for rc in config.get("flow_registries", []):
-        properties = {k: resolve_value(v) for k, v in rc.get("properties", {}).items()}
-        setup_registry(
-            rc["name"], properties, runtime_url, nifi_pat,
-            type_override=rc.get("type"),
-        )
-
-    services = config.get("controller_services", [])
-    if services:
-        reconcile_controller_services(services, runtime_url, nifi_pat)
-
-    providers = config.get("parameter_providers", [])
-    if providers:
-        reconcile_parameter_providers(providers, runtime_url, nifi_pat)
+    with nifi_session({"name": runtime_name, **config}, runtime_url):
+        apply_runtime_nifi(config)
 
     print(runtime_url)
     return runtime_url

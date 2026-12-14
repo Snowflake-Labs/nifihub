@@ -2,6 +2,7 @@
 # Copyright 2026 Snowflake Inc.
 # SPDX-License-Identifier: Apache-2.0
 
+import contextlib
 import json
 import os
 import sys
@@ -85,7 +86,7 @@ def test_describe_live_state_main_skips_conn_for_url_only(tmp_path, monkeypatch,
         ),
         "manage_connectors": types.SimpleNamespace(get_connector_config=lambda *args, **kwargs: pytest.fail("connector config should not be fetched")),
         "manage_flows": types.SimpleNamespace(
-            configure_nifi=lambda *args, **kwargs: None, nifi_api_url=lambda url: url
+            nifi_session=lambda *args, **kwargs: contextlib.nullcontext(), nifi_api_url=lambda url: url
         ),
     }
     module = import_cd_module("describe_live_state", stubs)
@@ -113,7 +114,7 @@ def test_describe_live_state_main_keeps_diagnostics_out_of_json_stdout(tmp_path,
         "describe_nifi_state": types.SimpleNamespace(describe_nifi_state=lambda *args, **kwargs: {}),
         "manage_connectors": types.SimpleNamespace(get_connector_config=lambda *args, **kwargs: {}),
         "manage_flows": types.SimpleNamespace(
-            configure_nifi=lambda *args, **kwargs: None, nifi_api_url=lambda url: url
+            nifi_session=lambda *args, **kwargs: contextlib.nullcontext(), nifi_api_url=lambda url: url
         ),
     }
     module = import_cd_module("describe_live_state", stubs)
@@ -141,7 +142,7 @@ def test_describe_live_state_main_uses_conn_when_not_all_url_managed(tmp_path, m
         "describe_nifi_state": types.SimpleNamespace(describe_nifi_state=lambda *args, **kwargs: {}),
         "manage_connectors": types.SimpleNamespace(get_connector_config=lambda *args, **kwargs: {}),
         "manage_flows": types.SimpleNamespace(
-            configure_nifi=lambda *args, **kwargs: None, nifi_api_url=lambda url: url
+            nifi_session=lambda *args, **kwargs: contextlib.nullcontext(), nifi_api_url=lambda url: url
         ),
     }
     module = import_cd_module("describe_live_state", stubs)

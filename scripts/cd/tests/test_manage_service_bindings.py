@@ -146,8 +146,6 @@ def _reconcile(module, target, properties, start=True, root_services=ROOT_SERVIC
     return module.reconcile_service_bindings(
         {"name": "Example Flow", "start": start, "service_bindings": [{"target": target, "properties": properties}]},
         root_services,
-        runtime_url="https://example.invalid/nifi-api",
-        nifi_pat="token",
     )
 
 
@@ -380,7 +378,7 @@ def test_binding_requires_explicit_start(fake_nipyapi, import_cd_module):
     with pytest.raises(RuntimeError, match="must explicitly set start"):
         module.reconcile_service_bindings(
             {"name": "Example Flow", "service_bindings": [{"target": "Lookup", "properties": {}}]},
-            ROOT_SERVICES, runtime_url="https://example.invalid/nifi-api", nifi_pat="token",
+            ROOT_SERVICES,
         )
 
 

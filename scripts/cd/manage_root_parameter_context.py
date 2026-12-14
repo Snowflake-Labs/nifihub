@@ -19,7 +19,6 @@ import re
 import nipyapi
 
 from manage_assets import ensure_asset, validate_asset_specs
-from manage_flows import configure_nifi
 from manage_parameters import _SECRET_RE, append_inherited_contexts, apply_parameter_plan, resolve_value
 from safe_exceptions import format_safe_exception
 
@@ -87,11 +86,10 @@ def _check_existing(context_id, parameters, assets):
             _fail(f"Parameter '{name}' {where} has a literal value and cannot be converted to an asset reference")
 
 
-def reconcile_root_parameter_context(spec, runtime_url, nifi_pat, nifi_auth=None, provider_context_names=None):
+def reconcile_root_parameter_context(spec, provider_context_names=None):
     """Bring the root process group's own parameter context to the declared state."""
     if not spec:
         return
-    configure_nifi(runtime_url, pat=nifi_pat, nifi_auth=nifi_auth)
     _validate_spec(spec)
     parameters = spec.get("parameters") or {}
     assets = spec.get("assets") or []

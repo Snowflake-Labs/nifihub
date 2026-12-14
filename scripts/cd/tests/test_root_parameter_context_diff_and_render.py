@@ -2,6 +2,7 @@
 # Copyright 2026 Snowflake Inc.
 # SPDX-License-Identifier: Apache-2.0
 
+import contextlib
 import types
 
 from diff_environments import diff_environments
@@ -108,7 +109,7 @@ def _install_root_parameter_context_api(
 
 def _describe_module_stubs():
     return {
-        "manage_flows": types.SimpleNamespace(configure_nifi=lambda *args, **kwargs: None, list_flow_pgs=lambda: []),
+        "manage_flows": types.SimpleNamespace(list_flow_pgs=lambda: []),
         "manage_controller_services": types.SimpleNamespace(list_root_pg_controller_services=lambda: []),
         "manage_service_bindings": types.SimpleNamespace(build_root_pg_service_uuid_to_name_map=lambda *_args, **_kwargs: {}, describe_flow_service_bindings=lambda *_args, **_kwargs: []),
         "manage_parameter_providers": types.SimpleNamespace(),
@@ -137,8 +138,6 @@ def test_describe_nifi_state_reports_root_parameter_context_without_secret_leaka
     module = import_cd_module("describe_nifi_state", _describe_module_stubs())
 
     state = module.describe_nifi_state(
-        "https://example.invalid/nifi-api",
-        pat="token",
         desired_root_parameter_context={
             "provided_parameter_contexts": ".*POSTGRES",
             "parameters": {
@@ -184,8 +183,6 @@ def test_describe_nifi_state_marks_missing_root_context(fake_nipyapi, import_cd_
     module = import_cd_module("describe_nifi_state", _describe_module_stubs())
 
     state = module.describe_nifi_state(
-        "https://example.invalid/nifi-api",
-        pat="token",
         desired_root_parameter_context={
             "provided_parameter_contexts": ".*POSTGRES",
             "parameters": {"Shared Query Timeout": "30 sec"},
@@ -219,8 +216,6 @@ def test_describe_nifi_state_blocks_root_parameter_context_read_and_sanitizes_er
     module = import_cd_module("describe_nifi_state", _describe_module_stubs())
 
     state = module.describe_nifi_state(
-        "https://example.invalid/nifi-api",
-        pat="token",
         desired_root_parameter_context={
             "assets": [{"name": "driver.jar", "url": "https://example.invalid/driver.jar", "parameter": "Database Driver"}],
         },
@@ -549,7 +544,7 @@ deployments:
         ),
         "manage_connectors": types.SimpleNamespace(get_connector_config=lambda *args, **kwargs: {}),
         "manage_flows": types.SimpleNamespace(
-            configure_nifi=lambda *args, **kwargs: None, nifi_api_url=lambda url: url
+            nifi_session=lambda *args, **kwargs: contextlib.nullcontext(), nifi_api_url=lambda url: url
         ),
     }
     module = import_cd_module("describe_live_state", stubs)
@@ -588,7 +583,6 @@ deployments:
     module.list_connectors = lambda conn: []
     module.describe_runtime = lambda *args, **kwargs: {"server_url": "https://runtime.example.invalid/nifi"}
     module.get_network_rules_for_runtime = lambda *args, **kwargs: []
-    module._resolve_nifi_auth = lambda rt_cfg: None
     monkeypatch.setenv("NIFI_RUNTIME_PAT", "token")
 
     module.build_live_state(str(config_path), conn={"account_url": "x", "pat": "y", "user": "z", "role": "r"})

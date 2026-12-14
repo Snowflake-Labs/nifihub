@@ -25,24 +25,7 @@ from validate_pr import snow_sql
 from config_runtime_mode import all_configured_runtimes_are_url_managed, deployment_is_url_managed, load_config
 from describe_nifi_state import describe_nifi_state
 from manage_connectors import get_connector_config
-from manage_flows import configure_nifi, nifi_api_url
-
-
-def _resolve_nifi_auth(rt_cfg):
-    """Build a resolved nifi_auth dict from a runtime config entry, or None."""
-    nifi_auth_cfg = rt_cfg.get("nifi_auth")
-    if not nifi_auth_cfg or nifi_auth_cfg.get("type") != "username_password":
-        return None
-    try:
-        from manage_parameters import resolve_value
-        return {
-            "type": "username_password",
-            "username": resolve_value(nifi_auth_cfg["username"]),
-            "password": resolve_value(nifi_auth_cfg["password"]),
-            "verify_ssl": nifi_auth_cfg.get("verify_ssl", True),
-        }
-    except Exception:
-        return None
+from manage_flows import nifi_api_url, nifi_session
 
 
 def _extract_connector_params(config_json):
@@ -234,8 +217,6 @@ def build_live_state(config_path, conn=None):
                 rt_name = rt_cfg["name"]
                 rt_url = rt_cfg["url"]
                 runtime_api_url = nifi_api_url(rt_url)
-                nifi_auth = _resolve_nifi_auth(rt_cfg)
-                nifi_pat = os.environ.get("NIFI_RUNTIME_PAT", "")
                 rt_entry = {
                     "name": rt_name,
                     "database": rt_cfg.get("database", ""),
@@ -254,14 +235,11 @@ def build_live_state(config_path, conn=None):
                     rt_entry["nifi"] = None
                 else:
                     try:
-                        nifi_state = describe_nifi_state(
-                            runtime_api_url,
-                            pat=nifi_pat,
-                            nifi_auth=nifi_auth,
-                            desired_flows=rt_cfg.get("flows", []),
-                            desired_root_parameter_context=rt_cfg.get("root_parameter_context"),
-                        )
-                        rt_entry["nifi"] = nifi_state
+                        with nifi_session(rt_cfg, runtime_api_url):
+                            rt_entry["nifi"] = describe_nifi_state(
+                                desired_flows=rt_cfg.get("flows", []),
+                                desired_root_parameter_context=rt_cfg.get("root_parameter_context"),
+                            )
                     except Exception as e:
                         print(f"[live] NiFi API error for {rt_name}: {e}", file=sys.stderr)
                         rt_entry["nifi"] = {"error": str(e)}
@@ -340,24 +318,22 @@ def build_live_state(config_path, conn=None):
             skip_nifi = rt_cfg_match and rt_cfg_match.get("reconcile") is False
 
             nifi_pat = os.environ.get("NIFI_RUNTIME_PAT", "")
-            nifi_auth = _resolve_nifi_auth(rt_cfg_match) if rt_cfg_match else None
+            has_nifi_auth = bool(rt_cfg_match and rt_cfg_match.get("nifi_auth"))
             if skip_nifi:
                 rt_entry["nifi"] = None
-            elif rt_status.upper() == "ACTIVE" and (nifi_pat or nifi_auth):
+            elif rt_status.upper() == "ACTIVE" and (nifi_pat or has_nifi_auth):
                 server_url = (_get(rt_desc, "server_url") if rt_desc else None) or ""
                 if not server_url and rt_cfg_match:
                     server_url = rt_cfg_match.get("url", "")
                 if server_url:
                     runtime_api_url = nifi_api_url(server_url)
                     try:
-                        nifi_state = describe_nifi_state(
-                            runtime_api_url,
-                            pat=nifi_pat,
-                            nifi_auth=nifi_auth,
-                            desired_flows=rt_cfg_match.get("flows", []) if rt_cfg_match else [],
-                            desired_root_parameter_context=rt_cfg_match.get("root_parameter_context") if rt_cfg_match else None,
-                        )
-                        rt_entry["nifi"] = nifi_state
+                        with nifi_session(rt_cfg_match or {"name": rt_name}, runtime_api_url):
+                            rt_entry["nifi"] = describe_nifi_state(
+                                desired_flows=rt_cfg_match.get("flows", []) if rt_cfg_match else [],
+                                desired_root_parameter_context=(
+                                    rt_cfg_match.get("root_parameter_context") if rt_cfg_match else None),
+                            )
                     except Exception as e:
                         print(f"[live] NiFi API error for {rt_name}: {e}", file=sys.stderr)
                         rt_entry["nifi"] = {"error": str(e)}
