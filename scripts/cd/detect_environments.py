@@ -19,10 +19,13 @@
 Emits one item per changed config environment, keyed by the account's
 github_environment field.
 """
+import argparse
 import json
 import os
 import subprocess
 import sys
+
+import yaml
 
 from environment_config import load_config
 from safe_exceptions import format_safe_exception
@@ -93,44 +96,63 @@ def _diff_base():
     return "HEAD~1"
 
 
-def main(output_path=None):
-    base = _diff_base()
-    print(f"[detect] Diffing {base} against HEAD")
+def github_environment(cfg, config_env):
+    """The GitHub Environment whose secrets a config's runs use."""
+    return (cfg or {}).get("account", {}).get("github_environment", config_env)
+
+
+def _changed_configs(base):
     result = subprocess.run(
         ["git", "diff", "--name-only", base, "HEAD", "--", "environments/*/config.yaml"],
         capture_output=True,
         text=True,
     )
     changed = [f.strip() for f in result.stdout.strip().split("\n") if f.strip()]
+    return [f for f in changed if len(f.split("/")) >= 3 and os.path.isfile(f)]
 
-    items = []
-    seen = set()
 
-    for filepath in changed:
-        parts = filepath.split("/")
-        if len(parts) < 3:
+def _config_at(rev, path):
+    """The config as committed at rev, or None if it did not exist there."""
+    shown = subprocess.run(["git", "show", f"{rev}:{path}"], capture_output=True, text=True)
+    return yaml.safe_load(shown.stdout) or {} if shown.returncode == 0 else None
+
+
+def items_for(paths, pinned_base=None):
+    """One matrix item per config environment.
+
+    pinned_base: for a pull request, the base commit. A config that exists there
+    must keep the github_environment it has there, so a change to a config cannot
+    move its run to another environment's secrets before the change is merged.
+    """
+    items, errors, seen = [], [], set()
+    for path in paths:
+        config_env = path.split("/")[1]
+        if config_env in seen:
             continue
-        config_env = parts[1]
-
+        seen.add(config_env)
         try:
-            cfg = load_config(filepath)
-        except Exception:
+            github_env = github_environment(load_config(path), config_env)
+        except Exception as exc:
+            errors.append(f"{path}: cannot be read: {format_safe_exception(exc)}")
             continue
+        if pinned_base:
+            base_cfg = _config_at(pinned_base, path)
+            if base_cfg is not None and github_environment(base_cfg, config_env) != github_env:
+                errors.append(
+                    f"{path}: account.github_environment changes to '{github_env}'; "
+                    "a change of environment is applied only after merge"
+                )
+                continue
+        items.append({"config_env": config_env, "github_env": github_env})
+    return items, errors
 
-        github_env = cfg.get("account", {}).get("github_environment", config_env)
 
-        if config_env not in seen:
-            seen.add(config_env)
-            items.append({"config_env": config_env, "github_env": github_env})
-
-    has_changes = len(items) > 0
-
+def write_outputs(items, output_path=None):
     lines = [
-        f"has_changes={'true' if has_changes else 'false'}",
+        f"has_changes={'true' if items else 'false'}",
         f"items={json.dumps(items)}",
     ]
     output = "\n".join(lines) + "\n"
-
     if output_path:
         with open(output_path, "a") as f:
             f.write(output)
@@ -138,5 +160,35 @@ def main(output_path=None):
         print(output, end="")
 
 
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", nargs="?", help="GITHUB_OUTPUT file; stdout when omitted")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--env", help="the one config environment to run (workflow_dispatch)")
+    mode.add_argument("--pr-base", help="pull request base commit; configs changed since it")
+    args = parser.parse_args(argv)
+
+    if args.env:
+        path = f"environments/{args.env}/config.yaml"
+        if not os.path.isfile(path):
+            print(f"Error: {path} not found", file=sys.stderr)
+            sys.exit(1)
+        paths, pinned = [path], None
+    elif args.pr_base:
+        print(f"[detect] Diffing {args.pr_base} against HEAD")
+        paths, pinned = _changed_configs(args.pr_base), args.pr_base
+    else:
+        base = _diff_base()
+        print(f"[detect] Diffing {base} against HEAD")
+        paths, pinned = _changed_configs(base), None
+
+    items, errors = items_for(paths, pinned_base=pinned)
+    if errors:
+        for error in errors:
+            print(f"Error: {error}", file=sys.stderr)
+        sys.exit(1)
+    write_outputs(items, args.output)
+
+
 if __name__ == "__main__":
-    main(sys.argv[1] if len(sys.argv) > 1 else None)
+    main()

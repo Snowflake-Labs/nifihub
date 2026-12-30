@@ -22,7 +22,7 @@ Each `config.yaml` defines one Snowflake account's Openflow resources. Changes m
 | Field | Required | Description |
 |-------|----------|-------------|
 | `name` | Yes | Human-readable account name (used in logs and comments) |
-| `github_environment` | Yes | GitHub Environment name that holds secrets for this account |
+| `github_environment` | Yes | GitHub Environment name that holds secrets for this account. Validation and apply both run in it; a PR cannot change it for an existing config (it takes effect after merge) |
 
 ### Deployment
 

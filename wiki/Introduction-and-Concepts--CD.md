@@ -88,9 +88,11 @@ For bound flows, the change plan reports service-binding drift, binding-health w
 
 This gives reviewers a clear picture of the infrastructure impact before merging.
 
+Validation runs each changed config in the GitHub Environment named by its `account.github_environment`, the same environment Environment CD applies it in. For a config that already exists on the base branch, the base branch's value is used: a PR that changes `github_environment` fails validation, and the new environment is used only after merge. A config that is new in the PR uses the environment it names, so protect sensitive GitHub Environments with deployment branch rules or required reviewers.
+
 ### Applying Changes
 
-When the PR merges to `main`, the **Environment CD** workflow applies the change plan to the target Snowflake account. Each environment runs in a separate GitHub Environment with its own credentials (`SNOWFLAKE_ACCOUNT_URL`, `SNOWFLAKE_USER`, `SNOWFLAKE_PAT`, `SNOWFLAKE_ROLE`).
+When the PR merges to `main`, the **Environment CD** workflow applies the change plan to the target Snowflake account. Each environment runs in a separate GitHub Environment with its own credentials (`SNOWFLAKE_ACCOUNT_URL`, `SNOWFLAKE_USER`, `SNOWFLAKE_PAT`, `SNOWFLAKE_ROLE`). Applies to the same GitHub Environment run one at a time, in the order they were queued; none is cancelled.
 
 When `service_bindings` are declared on a flow, the apply sequence is:
 
