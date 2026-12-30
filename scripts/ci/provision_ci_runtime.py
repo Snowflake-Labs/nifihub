@@ -33,41 +33,19 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "cd"))
 
-import yaml
-
-from snowflake_sql import snow_sql
+from environment_config import load_config
+from safe_exceptions import format_safe_exception
+from snowflake_sql import conn_from_env
 from manage_eai import create_runtime_eai
-from manage_runtime import create_runtime
-from manage_flows import nifi_api_url, nifi_session
+from manage_runtime import create_runtime, get_runtime_url
+from manage_flows import nifi_session
 from nifi_runtime import apply_runtime_nifi
 
 
-def get_conn():
-    return {
-        "account_url": os.environ["SNOWFLAKE_ACCOUNT_URL"],
-        "pat": os.environ["SNOWFLAKE_PAT"],
-        "user": os.environ["SNOWFLAKE_USER"],
-        "role": os.environ.get("SNOWFLAKE_ROLE", "OPENFLOW_ADMIN"),
-    }
-
-
-def get_runtime_url(database, schema, runtime_name, conn):
-    rows = snow_sql(
-        f"DESCRIBE OPENFLOW RUNTIME {database}.{schema}.{runtime_name}",
-        **conn
-    )
-    if not rows:
-        return ""
-    row = rows[0] if isinstance(rows, list) else rows
-    server_url = row.get("server_url") or row.get("SERVER_URL")
-    return nifi_api_url(server_url) if server_url else ""
-
-
 def provision(config_path, runtime_name):
-    with open(config_path) as f:
-        config = yaml.safe_load(f)
+    config = load_config(config_path)
 
-    conn = get_conn()
+    conn = conn_from_env()
     deployment = config["deployment"]
     database = config["database"]
     schema = config["schema"]
@@ -90,11 +68,11 @@ def provision(config_path, runtime_name):
         execute_as_role,
         eai_names=[eai],
         display_name=f"CI Runtime - {runtime_name}",
-        comment=f"Ephemeral CI runtime for flow testing",
+        comment="Ephemeral CI runtime for flow testing",
         **conn
     )
 
-    runtime_url = get_runtime_url(database, schema, runtime_name, conn)
+    runtime_url = get_runtime_url(runtime_name, database, schema, **conn)
     if not runtime_url:
         raise RuntimeError(f"Could not get runtime URL for {runtime_name}")
 
@@ -120,7 +98,7 @@ def main():
             with open(args.output_file, "w") as f:
                 f.write(url)
     except Exception as exc:
-        print(f"[ci] Provisioning failed: {exc}", file=sys.stderr)
+        print(f"[ci] Provisioning failed: {format_safe_exception(exc)}", file=sys.stderr)
         sys.exit(1)
 
 

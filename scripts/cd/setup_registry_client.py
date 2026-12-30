@@ -17,11 +17,14 @@
 import nipyapi
 
 
-def find_registry_client(name):
-    """The registry client with exactly this name, or None; several with the name raise."""
+def find_registry_client(name, required=False):
+    """The registry client with exactly this name, or None; several with the name raise.
+
+    required: raise when there is none, too.
+    """
     return nipyapi.utils.resolve_entity(
         name, nipyapi.versioning.get_registry_client, nipyapi.nifi.FlowRegistryClientEntity,
-        strict="ambiguous", greedy=False, identifier_type="name",
+        strict=True if required else "ambiguous", greedy=False, identifier_type="name",
     )
 
 

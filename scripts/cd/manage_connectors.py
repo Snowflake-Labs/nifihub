@@ -19,17 +19,7 @@ import os
 import tempfile
 import time
 
-from snowflake_sql import describe, snow_sql
-
-
-def fqn(database, schema, name):
-    return f"{database}.{schema}.{name}"
-
-
-def _get_status(desc):
-    if not desc:
-        return None
-    return desc.get("status") or desc.get("STATUS")
+from snowflake_sql import col, describe, fqn, snow_sql, sql_string
 
 
 def describe_connector(name, database, schema, **kwargs):
@@ -47,12 +37,16 @@ def create_connector(name, runtime_name, database, schema, definition,
         f"FROM DEFINITION {definition}"
     )
     if display_name:
-        sql += f" DISPLAY_NAME = '{display_name}'"
+        sql += f" DISPLAY_NAME = {sql_string(display_name)}"
     if comment:
-        sql += f" COMMENT = '{comment}'"
+        sql += f" COMMENT = {sql_string(comment)}"
     print(f"[connector] Creating {connector_fqn}...")
     snow_sql(sql, **kwargs)
     print(f"[connector] Created {connector_fqn}")
+
+
+def list_connectors(**kwargs):
+    return snow_sql("SHOW OPENFLOW CONNECTORS IN ACCOUNT", **kwargs) or []
 
 
 def connector_exists(name, database, schema, **kwargs):
@@ -60,11 +54,7 @@ def connector_exists(name, database, schema, **kwargs):
 
 
 def get_connector_config_uri(name, database, schema, **kwargs):
-    desc = describe_connector(name, database, schema, **kwargs)
-    if not desc:
-        return None
-    return (desc.get("live_version_location_uri")
-            or desc.get("LIVE_VERSION_LOCATION_URI"))
+    return col(describe_connector(name, database, schema, **kwargs), "live_version_location_uri")
 
 
 def get_connector_config(name, database, schema, **kwargs):
@@ -141,14 +131,14 @@ def wait_for_connector(name, database, schema, target_status, timeout=600, **kwa
     time.sleep(30)
     for attempt in range(6):
         desc = describe_connector(name, database, schema, **kwargs)
-        status = _get_status(desc)
+        status = col(desc, "status")
         if status == target_status:
             print(f"[connector] {connector_fqn} is now {target_status}")
             return
         print(f"[connector] {connector_fqn} still {status}, waiting... (attempt {attempt + 1}/6)")
         time.sleep(30)
     desc = describe_connector(name, database, schema, **kwargs)
-    status = _get_status(desc)
+    status = col(desc, "status")
     if status != target_status:
         raise RuntimeError(f"Connector {connector_fqn} did not reach {target_status} (current: {status})")
 
@@ -156,7 +146,7 @@ def wait_for_connector(name, database, schema, target_status, timeout=600, **kwa
 def start_connector(name, database, schema, **kwargs):
     connector_fqn = fqn(database, schema, name)
     desc = describe_connector(name, database, schema, **kwargs)
-    status = _get_status(desc)
+    status = col(desc, "status")
     if status == "RUNNING":
         print(f"[connector] {connector_fqn} already RUNNING")
         return
@@ -168,7 +158,7 @@ def start_connector(name, database, schema, **kwargs):
 def stop_connector(name, database, schema, **kwargs):
     connector_fqn = fqn(database, schema, name)
     desc = describe_connector(name, database, schema, **kwargs)
-    status = _get_status(desc)
+    status = col(desc, "status")
     if status == "STOPPED":
         print(f"[connector] {connector_fqn} already STOPPED")
         return
@@ -179,7 +169,7 @@ def stop_connector(name, database, schema, **kwargs):
         print(f"[connector] {connector_fqn} is {status}, waiting for stable state...")
         time.sleep(30)
         desc = describe_connector(name, database, schema, **kwargs)
-        status = _get_status(desc)
+        status = col(desc, "status")
         if status == "STOPPED":
             return
     print(f"[connector] Stopping {connector_fqn}...")

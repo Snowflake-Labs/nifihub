@@ -19,13 +19,10 @@ import sys
 
 import re
 
-import yaml
+import nipyapi
 
-from manage_parameters import resolve_value
+from environment_config import is_secret_ref, load_config, resolve_value, runtime_is_url_managed
 
-
-_SECRET_RE = re.compile(r'^\$\{\{\s*secrets\.')
-_UUID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', re.IGNORECASE)
 
 # Objects Openflow provisions on every runtime, by their exact names; never planned for removal.
 _AUTO_PROVISIONED_CS = {"Openflow - Snowflake Connection Service"}
@@ -42,12 +39,6 @@ def _norm(val):
 
 def _index_by_name(items):
     return {item["name"].upper(): item for item in (items or [])}
-
-
-def _is_secret_ref(val):
-    if not val or not isinstance(val, str):
-        return False
-    return bool(_SECRET_RE.match(val))
 
 
 def diff_network_rules(live_rules, desired_rules):
@@ -70,131 +61,37 @@ def diff_network_rules(live_rules, desired_rules):
     return {"created": created, "modified": modified, "deleted": deleted}
 
 
-def diff_nifi_controller_services(live_cs, desired_cs):
-    live_idx = {cs["name"]: cs for cs in (live_cs or [])}
-    desired_idx = {cs["name"]: cs for cs in (desired_cs or [])}
+def _diff_named(live_items, desired_items, exclude=frozenset(), registry=False):
+    """Diff NiFi components matched by exact name; secret references are never compared.
+
+    exclude: live names never planned for removal.
+    registry: compare properties only and skip credentials; otherwise compare type too
+        and skip properties whose live value is a component id.
+    """
+    live_idx = {item["name"]: item for item in (live_items or [])}
+    desired_idx = {item["name"]: item for item in (desired_items or [])}
 
     created = [v for k, v in desired_idx.items() if k not in live_idx]
-    deleted = [v for k, v in live_idx.items() if k not in desired_idx and k not in _AUTO_PROVISIONED_CS]
+    deleted = [v for k, v in live_idx.items() if k not in desired_idx and k not in exclude]
     modified = []
     unchanged = []
 
-    for name_upper, desired in desired_idx.items():
-        if name_upper not in live_idx:
+    for name, desired in desired_idx.items():
+        if name not in live_idx:
             continue
-        live = live_idx[name_upper]
+        live = live_idx[name]
         changes = {}
-        if _norm(live.get("type", "")).lower() != _norm(desired.get("type", "")).lower():
+        if not registry and _norm(live.get("type", "")).lower() != _norm(desired.get("type", "")).lower():
             changes["type"] = {"live": live.get("type"), "desired": desired.get("type")}
         live_props = live.get("properties", {})
-        desired_props = desired.get("properties", {})
-        for k, v in desired_props.items():
-            if _is_secret_ref(v):
+        for k, v in desired.get("properties", {}).items():
+            if is_secret_ref(v):
+                continue
+            if registry and k.lower() in ("personal access token", "password", "secret"):
                 continue
             live_v = live_props.get(k, "")
-            if _UUID_RE.match(str(live_v)):
+            if not registry and nipyapi.utils.is_uuid(str(live_v)):
                 continue
-            if _norm(live_v) != _norm(v):
-                changes[f"property:{k}"] = {"live": live_v, "desired": v}
-        if changes:
-            modified.append({"name": desired["name"], "changes": changes})
-        else:
-            unchanged.append(desired["name"])
-
-    return {"created": created, "modified": modified, "deleted": deleted, "unchanged": unchanged}
-
-
-def diff_nifi_root_pg_controller_services(live_cs, desired_cs):
-    """Diff root process group-scoped controller services (no auto-provisioned exclusions)."""
-    live_idx = {cs["name"]: cs for cs in (live_cs or [])}
-    desired_idx = {cs["name"]: cs for cs in (desired_cs or [])}
-
-    created = [v for k, v in desired_idx.items() if k not in live_idx]
-    deleted = [v for k, v in live_idx.items() if k not in desired_idx]
-    modified = []
-    unchanged = []
-
-    for name_upper, desired in desired_idx.items():
-        if name_upper not in live_idx:
-            continue
-        live = live_idx[name_upper]
-        changes = {}
-        if _norm(live.get("type", "")).lower() != _norm(desired.get("type", "")).lower():
-            changes["type"] = {"live": live.get("type"), "desired": desired.get("type")}
-        live_props = live.get("properties", {})
-        desired_props = desired.get("properties", {})
-        for k, v in desired_props.items():
-            if _is_secret_ref(v):
-                continue
-            live_v = live_props.get(k, "")
-            if _UUID_RE.match(str(live_v)):
-                continue
-            if _norm(live_v) != _norm(v):
-                changes[f"property:{k}"] = {"live": live_v, "desired": v}
-        if changes:
-            modified.append({"name": desired["name"], "changes": changes})
-        else:
-            unchanged.append(desired["name"])
-
-    return {"created": created, "modified": modified, "deleted": deleted, "unchanged": unchanged}
-
-
-def diff_nifi_parameter_providers(live_pp, desired_pp):
-    live_idx = {pp["name"]: pp for pp in (live_pp or [])}
-    desired_idx = {pp["name"]: pp for pp in (desired_pp or [])}
-
-    created = [v for k, v in desired_idx.items() if k not in live_idx]
-    deleted = [v for k, v in live_idx.items() if k not in desired_idx and k not in _AUTO_PROVISIONED_PP]
-    modified = []
-    unchanged = []
-
-    for name_upper, desired in desired_idx.items():
-        if name_upper not in live_idx:
-            continue
-        live = live_idx[name_upper]
-        changes = {}
-        if _norm(live.get("type", "")).lower() != _norm(desired.get("type", "")).lower():
-            changes["type"] = {"live": live.get("type"), "desired": desired.get("type")}
-        live_props = live.get("properties", {})
-        desired_props = desired.get("properties", {})
-        for k, v in desired_props.items():
-            if _is_secret_ref(v):
-                continue
-            live_v = live_props.get(k, "")
-            if _UUID_RE.match(str(live_v)):
-                continue
-            if _norm(live_v) != _norm(v):
-                changes[f"property:{k}"] = {"live": live_v, "desired": v}
-        if changes:
-            modified.append({"name": desired["name"], "changes": changes})
-        else:
-            unchanged.append(desired["name"])
-
-    return {"created": created, "modified": modified, "deleted": deleted, "unchanged": unchanged}
-
-
-def diff_nifi_registries(live_regs, desired_regs):
-    live_idx = {r["name"]: r for r in (live_regs or [])}
-    desired_idx = {r["name"]: r for r in (desired_regs or [])}
-
-    created = [v for k, v in desired_idx.items() if k not in live_idx]
-    deleted = [v for k, v in live_idx.items() if k not in desired_idx and k not in _AUTO_PROVISIONED_REG]
-    modified = []
-    unchanged = []
-
-    for name_upper, desired in desired_idx.items():
-        if name_upper not in live_idx:
-            continue
-        live = live_idx[name_upper]
-        changes = {}
-        live_props = live.get("properties", {})
-        desired_props = desired.get("properties", {})
-        for k, v in desired_props.items():
-            if _is_secret_ref(v):
-                continue
-            if k.lower() in ("personal access token", "password", "secret"):
-                continue
-            live_v = live_props.get(k, "")
             if _norm(live_v) != _norm(v):
                 changes[f"property:{k}"] = {"live": live_v, "desired": v}
         if changes:
@@ -354,7 +251,7 @@ def diff_nifi_parameters(live_params, desired_params):
     unchanged = []
 
     for key, desired_val in (desired_params or {}).items():
-        if _is_secret_ref(desired_val):
+        if is_secret_ref(desired_val):
             continue
         live_val = (live_params or {}).get(key)
         if live_val == "<sensitive>":
@@ -470,21 +367,24 @@ def diff_nifi_state(live_nifi, desired_rt):
     if not live_nifi or live_nifi.get("error"):
         return {"error": live_nifi.get("error") if live_nifi else "No NiFi state available"}
 
-    cs_diff = diff_nifi_controller_services(
+    cs_diff = _diff_named(
         live_nifi.get("controller_services", []),
-        desired_rt.get("controller_services", [])
+        desired_rt.get("controller_services", []),
+        exclude=_AUTO_PROVISIONED_CS,
     )
-    root_pg_cs_diff = diff_nifi_root_pg_controller_services(
+    root_pg_cs_diff = _diff_named(
         live_nifi.get("root_pg_controller_services", []),
         desired_rt.get("root_pg_controller_services", [])
     )
-    pp_diff = diff_nifi_parameter_providers(
+    pp_diff = _diff_named(
         live_nifi.get("parameter_providers", []),
-        desired_rt.get("parameter_providers", [])
+        desired_rt.get("parameter_providers", []),
+        exclude=_AUTO_PROVISIONED_PP,
     )
-    reg_diff = diff_nifi_registries(
+    reg_diff = _diff_named(
         live_nifi.get("flow_registries", []),
-        desired_rt.get("flow_registries", [])
+        desired_rt.get("flow_registries", []),
+        exclude=_AUTO_PROVISIONED_REG, registry=True,
     )
     flow_diff = diff_nifi_flows(
         live_nifi.get("flows", []),
@@ -637,8 +537,7 @@ def _nifi_diff_has_changes(nifi_diff):
 
 
 def diff_live(live_state, config_path):
-    with open(config_path) as f:
-        config = yaml.safe_load(f) or {}
+    config = load_config(config_path)
 
     result = {
         "account": config.get("account", {}),
@@ -694,7 +593,7 @@ def diff_live(live_state, config_path):
 
             live_rt = live_runtimes.get(rt_name_upper)
 
-            if rt_cfg.get("url"):
+            if runtime_is_url_managed(rt_cfg):
                 if not live_rt:
                     # No live state yet — treat as to_create so orchestrate.py
                     # runs the initial NiFi reconciliation (non-SOM path).

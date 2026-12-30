@@ -14,17 +14,15 @@
 # limitations under the License.
 
 #!/usr/bin/env python3
-import re
 from collections import defaultdict
 
 import nipyapi
 
-from manage_controller_services import list_root_pg_controller_services
+from environment_config import duplicate_names
 from manage_flows import find_flow_pg_by_name
 from safe_exceptions import format_safe_exception
 
 
-_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
 _ABSENT = object()
 
 
@@ -71,13 +69,9 @@ def _fetch(candidate):
 
 
 def _set_state(candidate, state):
-    """Move the target to state; nipyapi waits for it and raises if it does not get there."""
-    kind = _KINDS[candidate["kind"]]
-    entity = _fetch(candidate)
-    if kind["state"](entity) == state:
-        return entity
+    """Move the target to state; nipyapi skips a no-op, waits, and raises if it does not get there."""
     try:
-        kind["schedule"](entity, state)
+        _KINDS[candidate["kind"]]["schedule"](_fetch(candidate), state)
     except Exception as exc:
         raise RuntimeError(f"{_summary(candidate)} did not reach state {state}: {format_safe_exception(exc)}") from None
     return _fetch(candidate)
@@ -128,23 +122,22 @@ def resolve_service_binding_target(target_name, candidates):
 
 def build_root_pg_service_maps(declared_root_pg_services):
     """{name: id} for each declared root process group service; each must exist exactly once."""
-    declared = [service["name"] for service in declared_root_pg_services or []]
-    duplicates = sorted({name for name in declared if declared.count(name) > 1})
+    duplicates = duplicate_names(declared_root_pg_services)
     if duplicates:
         raise RuntimeError(
             f"Duplicate root_pg_controller_services declarations are not supported: {', '.join(duplicates)}"
         )
-    live_by_name = defaultdict(list)
-    for service in list_root_pg_controller_services():
-        live_by_name[service.component.name].append(service)
     name_to_id = {}
-    for name in declared:
-        matches = live_by_name.get(name, [])
-        if not matches:
+    for name in (service["name"] for service in declared_root_pg_services or []):
+        match = nipyapi.canvas.get_controller(
+            name, "name", greedy=False, parent_pg="root", descendants=False,
+            include_ancestors=False, include_reporting_tasks=False,
+        )
+        if not match:
             raise RuntimeError(f"Referenced root PG controller service '{name}' was not found on the runtime")
-        if len(matches) > 1:
+        if isinstance(match, list):
             raise RuntimeError(f"Referenced root PG controller service '{name}' is ambiguous on the runtime")
-        name_to_id[name] = matches[0].id
+        name_to_id[name] = match.id
     return name_to_id
 
 
@@ -259,7 +252,7 @@ def describe_flow_service_bindings(flow_pg_id, flow_name, binding_specs, root_pg
                 if live_value is not None:
                     if str(live_value) in root_pg_service_uuid_to_name:
                         state["service"] = root_pg_service_uuid_to_name[str(live_value)]
-                    elif _UUID_RE.match(str(live_value)):
+                    elif nipyapi.utils.is_uuid(str(live_value)):
                         state["warning"] = "Unmanaged controller service reference"
                     else:
                         state["warning"] = "Non-controller-service value configured"

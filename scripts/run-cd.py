@@ -28,11 +28,11 @@ Typical usage:
     export SNOWFLAKE_PAT=pat-token
     export SNOWFLAKE_ROLE=OPENFLOW_ADMIN
     export NIFI_RUNTIME_PAT=nifi-pat
-    export NIFIHUB_REGISTRY_PAT=ghp_...
-    python scripts/run-cd.py environments/demo/config.yaml
+    export GH_SECRETS_JSON='{"NIFIHUB_REGISTRY_PAT":"ghp_..."}'
+    python scripts/run-cd.py environments/example/config.yaml
 
     # Preview changes without applying (dry run)
-    python scripts/run-cd.py environments/demo/config.yaml --dry-run
+    python scripts/run-cd.py environments/example/config.yaml --dry-run
 
     # Apply against a local Apache NiFi using username/password auth
     export GH_SECRETS_JSON='{"NIFI_PASSWORD":"admin","NIFIHUB_REGISTRY_PAT":"ghp_..."}'
@@ -46,10 +46,10 @@ Required environment variables:
     SNOWFLAKE_ROLE          Snowflake role for SOM or mixed configs (e.g. OPENFLOW_ADMIN)
     NIFI_RUNTIME_PAT        NiFi Bearer token — not required if nifi_auth is set
                             in config.yaml with type: username_password
-    NIFIHUB_REGISTRY_PAT    GitHub PAT for Flow Registry Clients
 
 Optional environment variables:
-    GH_SECRETS_JSON         JSON object of secrets (for ${{ secrets.NAME }} resolution)
+    GH_SECRETS_JSON         JSON object of secrets (for ${{ secrets.NAME }} resolution),
+                            e.g. NIFIHUB_REGISTRY_PAT for Flow Registry Clients
     GH_VARS_JSON            JSON object of variables (for ${{ vars.NAME }} resolution)
 
 For URL-managed-only configs, the pipeline skips Snowflake discovery entirely and
@@ -91,7 +91,7 @@ def main():
 
     cd_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "cd"))
 
-    # Provide defaults for optional env vars so scripts don't crash on KeyError
+    # Pass empty secrets/vars to the child scripts when not supplied
     os.environ.setdefault("GH_SECRETS_JSON", "{}")
     os.environ.setdefault("GH_VARS_JSON", "{}")
 
@@ -134,7 +134,7 @@ def main():
         # Step 4: Apply changes
         print("[run-cd] Step 4/4: Applying changes...", file=sys.stderr)
         _run(
-            [sys.executable, os.path.join(cd_dir, "orchestrate.py"), changes, config_path],
+            [sys.executable, os.path.join(cd_dir, "orchestrate.py"), changes],
         )
         print("[run-cd] Done.", file=sys.stderr)
 

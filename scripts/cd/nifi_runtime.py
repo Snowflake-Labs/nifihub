@@ -36,7 +36,8 @@ from manage_flows import delete_flows, find_flow_pg_by_name, reconcile_flows, re
 from manage_parameter_providers import (
     delete_parameter_providers, fetch_auto_provisioned_provider, reconcile_parameter_providers,
 )
-from manage_parameters import reconcile_flow_parameter_state, resolve_value
+from environment_config import resolve_value
+from manage_parameters import reconcile_flow_parameter_state
 from manage_root_parameter_context import reconcile_root_parameter_context
 from manage_service_bindings import reconcile_service_bindings
 from setup_registry_client import find_registry_client, setup as setup_registry

@@ -27,41 +27,17 @@ Usage:
 import argparse
 import os
 import sys
-import traceback
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "cd"))
 
 import nipyapi
-import yaml
 
-from snowflake_sql import snow_sql
+from environment_config import load_config
+from safe_exceptions import format_safe_exception
+from snowflake_sql import conn_from_env
 from manage_eai import delete_runtime_eai
-from manage_runtime import delete_runtime, describe_runtime
-from manage_flows import nifi_api_url, nifi_session
-
-
-def get_conn():
-    return {
-        "account_url": os.environ["SNOWFLAKE_ACCOUNT_URL"],
-        "pat": os.environ["SNOWFLAKE_PAT"],
-        "user": os.environ["SNOWFLAKE_USER"],
-        "role": os.environ.get("SNOWFLAKE_ROLE", "OPENFLOW_ADMIN"),
-    }
-
-
-def get_runtime_url(database, schema, runtime_name, conn):
-    try:
-        rows = snow_sql(
-            f"DESCRIBE OPENFLOW RUNTIME {database}.{schema}.{runtime_name}",
-            **conn
-        )
-    except Exception:
-        return ""
-    if not rows:
-        return ""
-    row = rows[0] if isinstance(rows, list) else rows
-    server_url = row.get("server_url") or row.get("SERVER_URL")
-    return nifi_api_url(server_url) if server_url else ""
+from manage_runtime import delete_runtime, get_runtime_url
+from manage_flows import nifi_session
 
 
 def stop_all_flows(runtime_url, runtime_name):
@@ -71,23 +47,22 @@ def stop_all_flows(runtime_url, runtime_name):
                 try:
                     nipyapi.ci.stop_flow(pg.id, disable_controllers=True)
                 except Exception as e:
-                    print(f"[ci] Could not stop PG '{pg.component.name}': {e}", file=sys.stderr)
+                    print(f"[ci] Could not stop PG '{pg.component.name}': {format_safe_exception(e)}", file=sys.stderr)
     except Exception as e:
-        print(f"[ci] Could not list/stop flows: {e}", file=sys.stderr)
+        print(f"[ci] Could not list/stop flows: {format_safe_exception(e)}", file=sys.stderr)
 
 
 def teardown(config_path, runtime_name):
-    with open(config_path) as f:
-        config = yaml.safe_load(f)
+    config = load_config(config_path)
 
-    conn = get_conn()
+    conn = conn_from_env()
     database = config["database"]
     schema = config["schema"]
     network_rules = config.get("network_rules", [])
 
     print(f"[ci] Tearing down runtime {runtime_name}...", file=sys.stderr)
 
-    runtime_url = get_runtime_url(database, schema, runtime_name, conn)
+    runtime_url = get_runtime_url(runtime_name, database, schema, ignore_errors=True, **conn)
     if runtime_url:
         nifi_pat = os.environ.get("NIFI_RUNTIME_PAT", "")
         if nifi_pat:
@@ -96,8 +71,7 @@ def teardown(config_path, runtime_name):
     try:
         delete_runtime(runtime_name, database, schema, **conn)
     except Exception as e:
-        print(f"[ci] Runtime delete failed: {e}", file=sys.stderr)
-        traceback.print_exc()
+        print(f"[ci] Runtime delete failed: {format_safe_exception(e)}", file=sys.stderr)
 
     try:
         delete_runtime_eai(
@@ -105,7 +79,7 @@ def teardown(config_path, runtime_name):
             database=database, schema=schema, **conn
         )
     except Exception as e:
-        print(f"[ci] EAI cleanup failed: {e}", file=sys.stderr)
+        print(f"[ci] EAI cleanup failed: {format_safe_exception(e)}", file=sys.stderr)
 
     print(f"[ci] Teardown complete for {runtime_name}", file=sys.stderr)
 
@@ -119,8 +93,7 @@ def main():
     try:
         teardown(args.config, args.runtime_name)
     except Exception as exc:
-        print(f"[ci] Teardown failed: {exc}", file=sys.stderr)
-        traceback.print_exc()
+        print(f"[ci] Teardown failed: {format_safe_exception(exc)}", file=sys.stderr)
         sys.exit(1)
 
 

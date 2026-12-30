@@ -18,7 +18,6 @@ import sys
 
 import nipyapi
 
-from manage_controller_services import list_root_pg_controller_services
 from manage_service_bindings import build_root_pg_service_uuid_to_name_map, describe_flow_service_bindings
 from safe_exceptions import format_safe_exception
 
@@ -295,7 +294,7 @@ def describe_nifi_state(desired_flows=None, desired_root_parameter_context=None)
             "properties": _clean_properties(cs.component.properties),
         })
 
-    root_pg_cs_list = list_root_pg_controller_services()
+    root_pg_cs_list = nipyapi.canvas.list_all_controllers("root", descendants=False, include_ancestors=False) or []
     root_pg_controller_services = []
     for cs in root_pg_cs_list:
         root_pg_controller_services.append({
@@ -372,7 +371,7 @@ def describe_nifi_state(desired_flows=None, desired_root_parameter_context=None)
             if params:
                 parameters[pg.component.name] = params
         except Exception as e:
-            print(f"[nifi] Could not get parameters for '{pg.component.name}': {e}", file=sys.stderr)
+            print(f"[nifi] Could not get parameters for '{pg.component.name}': {format_safe_exception(e)}", file=sys.stderr)
 
     return {
         "controller_services": controller_services,

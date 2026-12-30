@@ -79,6 +79,8 @@ jobs:
           SNOWFLAKE_PAT: ${{ secrets.SNOWFLAKE_PAT }}
           SNOWFLAKE_ROLE: ${{ vars.SNOWFLAKE_ROLE }}
           NIFI_RUNTIME_PAT: ${{ secrets.NIFI_RUNTIME_PAT }}
+          GH_SECRETS_JSON: ${{ toJSON(secrets) }}
+          GH_VARS_JSON: ${{ toJSON(vars) }}
         run: |
           cd scripts/cd
           python describe_live_state.py ../../environments/${{ matrix.item.config_env }}/config.yaml > /tmp/live-state.json
@@ -99,4 +101,4 @@ jobs:
           GH_VARS_JSON: ${{ toJSON(vars) }}
         run: |
           cd scripts/cd
-          python orchestrate.py /tmp/changes.json ../../environments/${{ matrix.item.config_env }}/config.yaml
+          python orchestrate.py /tmp/changes.json

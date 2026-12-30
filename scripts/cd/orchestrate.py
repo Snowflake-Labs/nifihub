@@ -20,19 +20,19 @@ import os
 import sys
 
 from manage_deployment import (
-    create_deployment, alter_deployment, delete_deployment, describe_deployment, snow_sql
+    create_deployment, alter_deployment, delete_deployment, describe_deployment
 )
 from manage_eai import create_runtime_eai, delete_runtime_eai, eai_name_for_runtime, namespaced_nr_name
-from manage_eai import create_network_rule, alter_network_rule, drop_network_rule, drop_eai
+from manage_eai import create_network_rule, alter_network_rule, drop_network_rule
 from manage_runtime import (
-    create_runtime, alter_runtime, delete_runtime, describe_runtime,
+    create_runtime, alter_runtime, delete_runtime, describe_runtime, get_runtime_url,
     suspend_runtime, resume_runtime
 )
-from manage_parameters import resolve_value
-from manage_flows import nifi_api_url, nifi_session
+from environment_config import resolve_value, runtime_is_url_managed
+from manage_flows import nifi_session
 from nifi_runtime import apply_nifi, remove_runtime_nifi
 from safe_exceptions import format_safe_exception
-from snowflake_sql import log_session_identity
+from snowflake_sql import col, conn_from_env, log_session_identity
 from manage_connectors import (
     create_connector, connector_exists, describe_connector,
     apply_connector_config, get_connector_config, put_connector_config,
@@ -42,54 +42,8 @@ from manage_connectors import (
 )
 
 
-def get_conn():
-    return {
-        "account_url": os.environ.get("SNOWFLAKE_ACCOUNT_URL", ""),
-        "pat": os.environ.get("SNOWFLAKE_PAT", ""),
-        "user": os.environ.get("SNOWFLAKE_USER", ""),
-        "role": os.environ.get("SNOWFLAKE_ROLE", "OPENFLOW_ADMIN"),
-    }
-
-
-def deployment_exists(name, conn):
-    return describe_deployment(name, **conn) is not None
-
-
-def runtime_exists(name, database, schema, conn):
-    return describe_runtime(name, database, schema, **conn) is not None
-
-
-def get_runtime_url(database, schema, runtime_name, account_url="", **conn):
-    rows = snow_sql(
-        f"DESCRIBE OPENFLOW RUNTIME {database}.{schema}.{runtime_name}",
-        account_url=account_url, **conn
-    )
-    if not rows:
-        return ""
-    row = rows[0] if isinstance(rows, list) else rows
-    server_url = row.get("server_url") or row.get("SERVER_URL")
-    if server_url:
-        return nifi_api_url(server_url)
-    key = row.get("key") or row.get("KEY")
-    if not key:
-        return ""
-    host = account_url.replace("https://", "").replace("http://", "").split(".snowflakecomputing.com")[0]
-    account_id = host.lower().replace("_", "-")
-    return f"https://of--{account_id}.snowflakecomputing.app/{key}/nifi-api"
-
-
-def _has_som_api(rt):
-    """Return True if this runtime is managed via SOM SQL API (no explicit url)."""
-    return not rt.get("url")
-
-
-
 def _runtime_url(rt, conn):
-    """Return the NiFi runtime URL from config if present, otherwise query via SQL."""
-    url = rt.get("url", "")
-    if url:
-        return nifi_api_url(url)
-    return get_runtime_url(rt["database"], rt["schema"], rt["name"], **conn)
+    return get_runtime_url(rt["name"], rt.get("database"), rt.get("schema"), url=rt.get("url"), **conn)
 
 
 def _format_blocked_entries(entries):
@@ -130,7 +84,7 @@ def _reconcile_connectors(rt, conn):
             wait_for_connector(name, database, schema, "STOPPED", **conn)
         else:
             desc = describe_connector(name, database, schema, **conn)
-            status = (desc.get("status") or desc.get("STATUS")) if desc else None
+            status = col(desc, "status")
             if status in ("STARTING", "CREATING", "STOPPING"):
                 print(f"[connector] {name} is in {status} state — skipping reconciliation")
                 continue
@@ -187,7 +141,7 @@ def _delete_connectors(connectors, database, schema, conn):
 def apply_deployment_creates(created_deps, conn, errors):
     for dep in created_deps:
         runtimes = dep.get("runtimes_to_create", [])
-        som_needed = any(_has_som_api(rt) for rt in runtimes)
+        som_needed = any(not runtime_is_url_managed(rt) for rt in runtimes)
         if som_needed:
             create_deployment(
                 dep["name"], dep.get("deployment_type", "SNOWFLAKE"),
@@ -210,7 +164,7 @@ def apply_runtime_create(deployment_name, rt, conn):
     database = rt["database"]
     schema = rt["schema"]
 
-    if _has_som_api(rt):
+    if not runtime_is_url_managed(rt):
         eai = create_runtime_eai(
             rt["name"], rt.get("network_rules", []),
             database, schema, execute_as_role=rt.get("execute_as_role"), **conn
@@ -228,7 +182,7 @@ def apply_runtime_create(deployment_name, rt, conn):
         print(f"[orchestrate] Runtime {rt['name']} has explicit URL — skipping SOM API create")
 
     if rt.get("suspend"):
-        if _has_som_api(rt):
+        if not runtime_is_url_managed(rt):
             suspend_runtime(rt["name"], database, schema, **conn)
         print(f"[orchestrate] Runtime {rt['name']} has suspend=true — skipping NiFi reconciliation")
         return
@@ -253,9 +207,9 @@ def apply_deployment_modifications(modified_deps, conn, errors):
         all_rts = (rtc.get("created", [])
                    + [m["new"] for m in rtc.get("modified", [])]
                    + rtc.get("deleted", []))
-        som_needed = any(_has_som_api(rt) for rt in all_rts)
+        som_needed = any(not runtime_is_url_managed(rt) for rt in all_rts)
 
-        if som_needed and not deployment_exists(dep["name"], conn):
+        if som_needed and describe_deployment(dep["name"], **conn) is None:
             print(f"[orchestrate] Deployment {dep['name']} not found for role {conn['role']} — falling back to CREATE")
             all_create = rtc.get("created", []) + [m["new"] for m in rtc.get("modified", [])]
             fallback = {**dep, "runtimes_to_create": all_create}
@@ -277,10 +231,10 @@ def apply_deployment_modifications(modified_deps, conn, errors):
             rt_new = mod["new"]
             rt_old = mod.get("old", rt_new)
             try:
-                if _has_som_api(rt_new):
+                if not runtime_is_url_managed(rt_new):
                     exists = (
-                        runtime_exists(rt_old["name"], rt_old["database"], rt_old["schema"], conn)
-                        or runtime_exists(rt_new["name"], rt_new["database"], rt_new["schema"], conn)
+                        describe_runtime(rt_old["name"], rt_old["database"], rt_old["schema"], **conn) is not None
+                        or describe_runtime(rt_new["name"], rt_new["database"], rt_new["schema"], **conn) is not None
                     )
                     if not exists:
                         print(f"[orchestrate] Runtime {rt_new['name']} not found for role {conn['role']} "
@@ -295,8 +249,8 @@ def apply_deployment_modifications(modified_deps, conn, errors):
 
         for rt in rtc.get("deleted", []):
             try:
-                if _has_som_api(rt):
-                    if not runtime_exists(rt["name"], rt["database"], rt["schema"], conn):
+                if not runtime_is_url_managed(rt):
+                    if describe_runtime(rt["name"], rt["database"], rt["schema"], **conn) is None:
                         print(f"[orchestrate] Runtime {rt['name']} not found for role {conn['role']} — skipping delete")
                         continue
                 else:
@@ -306,7 +260,7 @@ def apply_deployment_modifications(modified_deps, conn, errors):
                 if runtime_url:
                     with nifi_session(rt, runtime_url):
                         remove_runtime_nifi(rt, runtime_url)
-                if _has_som_api(rt):
+                if not runtime_is_url_managed(rt):
                     delete_runtime(rt["name"], rt["database"], rt["schema"], **conn)
                     delete_runtime_eai(
                         rt["name"], rt.get("network_rules", []),
@@ -322,7 +276,7 @@ def apply_runtime_modification(mod, conn):
     rt = mod["new"]
     database = rt["database"]
     schema = rt["schema"]
-    som = _has_som_api(rt)
+    som = not runtime_is_url_managed(rt)
     suspend_change = None
 
     if som:
@@ -415,7 +369,7 @@ def apply_deployment_deletes(deleted_deps, conn, errors):
                         remove_runtime_nifi(rt, runtime_url)
                 _delete_connectors(rt.get("connectors", []), rt["database"], rt["schema"], conn)
 
-                if _has_som_api(rt):
+                if not runtime_is_url_managed(rt):
                     delete_runtime(rt["name"], rt["database"], rt["schema"], **conn)
                     delete_runtime_eai(
                         rt["name"], rt.get("network_rules", []),
@@ -426,18 +380,18 @@ def apply_deployment_deletes(deleted_deps, conn, errors):
                 print(f"[orchestrate] ERROR: {msg}")
                 errors.append(msg)
 
-        som_rts = [rt for rt in dep.get("runtimes_to_delete", []) if _has_som_api(rt)]
+        som_rts = [rt for rt in dep.get("runtimes_to_delete", []) if not runtime_is_url_managed(rt)]
         if som_rts:
             delete_deployment(dep["name"], **conn)
         else:
             print(f"[orchestrate] Deployment {dep['name']} has only URL-managed runtimes — skipping deployment delete")
 
 
-def orchestrate(changes_path, config_path):
+def orchestrate(changes_path):
     with open(changes_path) as f:
         changes = json.load(f)
 
-    conn = get_conn()
+    conn = conn_from_env(required=False)
     log_session_identity(**conn)
     deployments = changes.get("deployments", {})
     errors = []
@@ -457,11 +411,10 @@ def orchestrate(changes_path, config_path):
 
 def main():
     parser = argparse.ArgumentParser(description="Orchestrate environment changes")
-    parser.add_argument("changes", help="Path to changes JSON from diff_environments.py")
-    parser.add_argument("config", help="Path to current config.yaml")
+    parser.add_argument("changes", help="Path to changes JSON from translate_live_diff.py")
     args = parser.parse_args()
 
-    orchestrate(args.changes, args.config)
+    orchestrate(args.changes)
 
 
 if __name__ == "__main__":

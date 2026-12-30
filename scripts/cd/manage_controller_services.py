@@ -16,26 +16,17 @@
 #!/usr/bin/env python3
 import nipyapi
 
-from manage_parameters import resolve_value
-
-
-def list_root_pg_controller_services():
-    """The controller services defined in the root process group itself."""
-    return nipyapi.canvas.list_all_controllers("root", descendants=False, include_ancestors=False) or []
+from environment_config import resolve_value
 
 
 def _find(name, root_pg):
     """The service with exactly this name in its scope, or None; several with the name raise."""
     if root_pg:
-        getter = lambda n, identifier_type, greedy: nipyapi.utils.filter_obj(  # noqa: E731
-            list_root_pg_controller_services(), n, identifier_type, greedy=greedy
+        return nipyapi.canvas.get_controller(
+            name, parent_pg="root", descendants=False, include_ancestors=False, include_reporting_tasks=False,
+            greedy=False, strict="ambiguous",
         )
-    else:
-        getter = nipyapi.canvas.get_management_controller
-    return nipyapi.utils.resolve_entity(
-        name, getter, nipyapi.nifi.ControllerServiceEntity,
-        strict="ambiguous", greedy=False, identifier_type="name",
-    )
+    return nipyapi.canvas.get_management_controller(name, greedy=False, strict="ambiguous")
 
 
 def reconcile_controller_services(services, root_pg=False):

@@ -28,6 +28,9 @@ import os
 import re
 import subprocess
 import tempfile
+import time
+
+from safe_exceptions import format_safe_exception
 
 _NOT_FOUND = re.compile(r"\b002003\b")
 
@@ -36,7 +39,7 @@ class SnowflakeNotFound(RuntimeError):
     """The object does not exist, or the role has no privilege on it (Snowflake error 002003)."""
 
 
-def _parse_account(account_url):
+def parse_account(account_url):
     host = account_url.replace("https://", "").replace("http://", "").rstrip("/")
     account = host.split(".snowflakecomputing.com")[0] if ".snowflakecomputing.com" in host else host
     return account, host
@@ -49,7 +52,7 @@ def snow_sql(sql, account_url, pat, user, role, database=None, schema=None, time
         SnowflakeNotFound: Snowflake reported the object missing or not authorized.
         RuntimeError: any other failure, including no connection and timeouts.
     """
-    account, host = _parse_account(account_url)
+    account, host = parse_account(account_url)
     with tempfile.NamedTemporaryFile(mode="w", suffix=".token", delete=False) as f:
         f.write(pat.strip())
         token_file = f.name
@@ -83,6 +86,30 @@ def snow_sql(sql, account_url, pat, user, role, database=None, schema=None, time
     return []
 
 
+def sql_string(value):
+    """value as a single-quoted SQL string literal, with quotes and backslashes escaped."""
+    return "'" + str(value).replace("\\", "\\\\").replace("'", "''") + "'"
+
+
+def fqn(database, schema, name):
+    return f"{database}.{schema}.{name}"
+
+
+def conn_from_env(required=True):
+    """Snowflake connection settings from the SNOWFLAKE_* environment variables.
+
+    required: raise KeyError when SNOWFLAKE_ACCOUNT_URL, SNOWFLAKE_PAT or SNOWFLAKE_USER is
+    unset; when False they default to "".
+    """
+    env = os.environ.__getitem__ if required else (lambda key: os.environ.get(key, ""))
+    return {
+        "account_url": env("SNOWFLAKE_ACCOUNT_URL"),
+        "pat": env("SNOWFLAKE_PAT"),
+        "user": env("SNOWFLAKE_USER"),
+        "role": os.environ.get("SNOWFLAKE_ROLE", "OPENFLOW_ADMIN"),
+    }
+
+
 def log_session_identity(**conn):
     """Print who the CD runs as, so a missing object can be read against the role that looked.
 
@@ -93,12 +120,61 @@ def log_session_identity(**conn):
     print(f"[preflight] Operating as user {row.get('U')} with role {row.get('R')} (secondary roles: {secondary})")
 
 
-def describe(sql, **conn):
-    """The first row DESCRIBE returns, or None when the object is not there; other failures raise."""
+def col(row, key):
+    """A column of a snow sql row, whichever case it came back in; None when there is no row."""
+    if not row:
+        return None
+    return row.get(key) or row.get(key.upper()) or row.get(key.lower())
+
+
+def describe(sql, required=False, **conn):
+    """The first row DESCRIBE returns, or None when the object is not there; other failures raise.
+
+    required: raise SnowflakeNotFound instead of returning None for a missing object.
+    """
     try:
         rows = snow_sql(sql, **conn)
     except SnowflakeNotFound:
+        if required:
+            raise
         return None
     if isinstance(rows, list):
         return rows[0] if rows else None
     return rows or None
+
+
+def run_create(sql, kind, label, exists_note, **conn):
+    """Run a CREATE that can outlive snow sql's wait: False when the object already exists, else True (poll it)."""
+    print(f"[{kind}] Creating {label}...")
+    try:
+        snow_sql(sql, timeout=900, **conn)
+    except RuntimeError as e:
+        err = str(e).lower()
+        if "already exists" in err:
+            print(f"[{kind}] {label} already exists — {exists_note}")
+            return False
+        if "timed out" not in err:
+            raise
+        print(f"[{kind}] CREATE command timed out, polling for status...")
+    print(f"[{kind}] Waiting for {label} to become ACTIVE...")
+    return True
+
+
+def wait_status(kind, label, describe_fn, target_statuses, timeout=600, interval=15):
+    """Poll describe_fn until the object reaches one of target_statuses; a *FAILED status raises."""
+    start = time.time()
+    while time.time() - start < timeout:
+        try:
+            status = col(describe_fn(), "status")
+        except Exception as e:
+            print(f"[{kind}] {label} describe failed ({format_safe_exception(e)}), retrying...")
+            time.sleep(interval)
+            continue
+        if status in target_statuses:
+            print(f"[{kind}] {label} reached status {status}")
+            if "FAILED" in status:
+                raise RuntimeError(f"{kind.capitalize()} {label} entered failed state: {status}")
+            return status
+        print(f"[{kind}] {label} status: {status}, waiting...")
+        time.sleep(interval)
+    raise TimeoutError(f"{kind.capitalize()} {label} did not reach {target_statuses} within {timeout}s")

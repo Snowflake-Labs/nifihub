@@ -87,6 +87,8 @@ jobs:
           SNOWFLAKE_PAT: ${{ secrets.SNOWFLAKE_PAT }}
           SNOWFLAKE_ROLE: ${{ vars.SNOWFLAKE_ROLE }}
           NIFI_RUNTIME_PAT: ${{ secrets.NIFI_RUNTIME_PAT }}
+          GH_SECRETS_JSON: ${{ toJSON(secrets) }}
+          GH_VARS_JSON: ${{ toJSON(vars) }}
         run: |
           cd scripts/cd
           python describe_live_state.py ../../environments/${{ matrix.env_name }}/config.yaml > /tmp/live-state.json
@@ -94,6 +96,9 @@ jobs:
           cat /tmp/live-state.json
 
       - name: Compute live diff
+        env:
+          GH_SECRETS_JSON: ${{ toJSON(secrets) }}
+          GH_VARS_JSON: ${{ toJSON(vars) }}
         run: |
           cd scripts/cd
           python diff_live.py /tmp/live-state.json ../../environments/${{ matrix.env_name }}/config.yaml > /tmp/change-plan.json

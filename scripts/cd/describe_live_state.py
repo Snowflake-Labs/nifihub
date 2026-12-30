@@ -19,15 +19,18 @@ import os
 import sys
 from contextlib import redirect_stdout
 
-import yaml
-
-from snowflake_sql import SnowflakeNotFound, describe, log_session_identity, snow_sql
-from config_runtime_mode import (
-    all_configured_runtimes_are_url_managed, deployment_is_url_managed, load_config, runtime_is_url_managed,
+from snowflake_sql import col, conn_from_env, log_session_identity
+from environment_config import (
+    all_configured_runtimes_are_url_managed, deployment_is_url_managed, load_config,
+    runtime_is_url_managed,
 )
 from describe_nifi_state import describe_nifi_state
-from manage_connectors import get_connector_config
-from manage_flows import nifi_api_url, nifi_session
+from manage_connectors import get_connector_config, list_connectors
+from manage_deployment import list_deployments
+from manage_eai import REGISTRY_NR_BASE_NAME, describe_eai, describe_network_rule, eai_name_for_runtime, namespaced_nr_name
+from manage_runtime import describe_runtime, get_runtime_url, list_runtimes
+from manage_flows import nifi_session
+from safe_exceptions import format_safe_exception
 
 
 def _extract_connector_params(config_json):
@@ -52,65 +55,16 @@ def _extract_connector_params(config_json):
     return params
 
 
-def _conn():
-    return {
-        "account_url": os.environ["SNOWFLAKE_ACCOUNT_URL"],
-        "pat": os.environ["SNOWFLAKE_PAT"],
-        "user": os.environ["SNOWFLAKE_USER"],
-        "role": os.environ.get("SNOWFLAKE_ROLE", "OPENFLOW_ADMIN"),
-    }
-
-
-def _get(row, key):
-    return row.get(key) or row.get(key.upper()) or row.get(key.lower())
-
-
-def _eai_name_for_runtime(runtime_name):
-    return f"OPENFLOW_{runtime_name}_EAI"
-
-
-def list_deployments(conn):
-    return snow_sql("SHOW OPENFLOW DEPLOYMENTS IN ACCOUNT", **conn) or []
-
-
-def describe_deployment(name, conn):
-    return describe(f"DESCRIBE OPENFLOW DEPLOYMENT {name}", **conn)
-
-
-def list_runtimes(conn):
-    return snow_sql("SHOW OPENFLOW RUNTIMES IN ACCOUNT", **conn) or []
-
-
-def describe_runtime(name, database, schema, conn):
-    return describe(f"DESCRIBE OPENFLOW RUNTIME {database}.{schema}.{name}", **conn)
-
-
-def list_connectors(conn):
-    return snow_sql("SHOW OPENFLOW CONNECTORS IN ACCOUNT", **conn) or []
-
-
-def describe_eai(eai_name, conn):
-    try:
-        return snow_sql(f"DESCRIBE EXTERNAL ACCESS INTEGRATION {eai_name}", **conn) or []
-    except SnowflakeNotFound:
-        return None
-
-
-def describe_network_rule(fqn, conn):
-    return describe(f"DESCRIBE NETWORK RULE {fqn}", **conn)
-
-
 def get_network_rules_for_runtime(runtime_name, database, schema, conn):
-    eai_name = _eai_name_for_runtime(runtime_name)
-    eai_rows = describe_eai(eai_name, conn)
+    eai_rows = describe_eai(eai_name_for_runtime(runtime_name), **conn)
     if not eai_rows:
         return []
 
     allowed_nr_str = ""
     for row in eai_rows:
-        prop = _get(row, "property") or ""
+        prop = col(row, "property") or ""
         if prop == "ALLOWED_NETWORK_RULES":
-            allowed_nr_str = _get(row, "property_value") or ""
+            allowed_nr_str = col(row, "property_value") or ""
             break
 
     if not allowed_nr_str:
@@ -121,8 +75,8 @@ def get_network_rules_for_runtime(runtime_name, database, schema, conn):
     prefix = f"{runtime_name.upper()}_"
     internal_nr_name = f"OPENFLOW_{runtime_name.upper()}_NR"
     # Registry NR is now namespaced per runtime; also skip legacy un-namespaced form
-    namespaced_registry_nr = f"{database}.{schema}.{prefix}OPENFLOW_NIFIHUB_REGISTRY_NR"
-    legacy_registry_nr = f"{database}.{schema}.OPENFLOW_NIFIHUB_REGISTRY_NR"
+    namespaced_registry_nr = f"{database}.{schema}.{namespaced_nr_name(runtime_name, REGISTRY_NR_BASE_NAME)}"
+    legacy_registry_nr = f"{database}.{schema}.{REGISTRY_NR_BASE_NAME}"
 
     rules = []
     for nr_fqn in nr_fqns:
@@ -135,11 +89,11 @@ def get_network_rules_for_runtime(runtime_name, database, schema, conn):
         if not nr_fqn.upper().startswith(f"{database}.{schema}.".upper()):
             continue
 
-        desc = describe_network_rule(nr_fqn, conn)
+        desc = describe_network_rule(nr_fqn, **conn)
         if not desc:
             continue
 
-        value_list_str = _get(desc, "value_list") or ""
+        value_list_str = col(desc, "value_list") or ""
         values = [v.strip() for v in value_list_str.split(",") if v.strip()]
 
         # Strip the runtime name prefix to recover the logical name used in the YAML config.
@@ -149,8 +103,8 @@ def get_network_rules_for_runtime(runtime_name, database, schema, conn):
 
         rules.append({
             "name": logical_name,
-            "type": _get(desc, "type") or "HOST_PORT",
-            "mode": _get(desc, "mode") or "EGRESS",
+            "type": col(desc, "type") or "HOST_PORT",
+            "mode": col(desc, "mode") or "EGRESS",
             "values": values,
         })
 
@@ -160,9 +114,9 @@ def get_network_rules_for_runtime(runtime_name, database, schema, conn):
 def build_live_state(config_path, conn=None):
     config = load_config(config_path)
 
-    all_live_deployments = list_deployments(conn) if conn else []
-    all_live_runtimes = list_runtimes(conn) if conn else []
-    all_live_connectors = list_connectors(conn) if conn else []
+    all_live_deployments = list_deployments(**conn) if conn else []
+    all_live_runtimes = list_runtimes(**conn) if conn else []
+    all_live_connectors = list_connectors(**conn) if conn else []
 
     live_state = {"deployments": []}
 
@@ -171,7 +125,7 @@ def build_live_state(config_path, conn=None):
 
         live_dep = None
         for d in all_live_deployments:
-            if (_get(d, "name") or "").upper() == dep_name.upper():
+            if (col(d, "name") or "").upper() == dep_name.upper():
                 live_dep = d
                 break
 
@@ -192,7 +146,7 @@ def build_live_state(config_path, conn=None):
             for rt_cfg in dep_runtimes_cfg:
                 rt_name = rt_cfg["name"]
                 rt_url = rt_cfg["url"]
-                runtime_api_url = nifi_api_url(rt_url)
+                runtime_api_url = get_runtime_url(rt_name, None, None, url=rt_url)
                 rt_entry = {
                     "name": rt_name,
                     "database": rt_cfg.get("database", ""),
@@ -217,78 +171,78 @@ def build_live_state(config_path, conn=None):
                                 desired_root_parameter_context=rt_cfg.get("root_parameter_context"),
                             )
                     except Exception as e:
-                        print(f"[live] NiFi API error for {rt_name}: {e}", file=sys.stderr)
-                        rt_entry["nifi"] = {"error": str(e)}
+                        print(f"[live] NiFi API error for {rt_name}: {format_safe_exception(e)}", file=sys.stderr)
+                        rt_entry["nifi"] = {"error": format_safe_exception(e)}
                 dep_entry["runtimes"].append(rt_entry)
             live_state["deployments"].append(dep_entry)
             continue
 
         dep_entry = {
-            "name": _get(live_dep, "name"),
-            "deployment_type": _get(live_dep, "type") or "SNOWFLAKE",
-            "display_name": _get(live_dep, "display_name") or "",
-            "comment": _get(live_dep, "comment") or "",
-            "status": _get(live_dep, "status") or "UNKNOWN",
+            "name": col(live_dep, "name"),
+            "deployment_type": col(live_dep, "type") or "SNOWFLAKE",
+            "display_name": col(live_dep, "display_name") or "",
+            "comment": col(live_dep, "comment") or "",
+            "status": col(live_dep, "status") or "UNKNOWN",
             "runtimes": [],
         }
 
         dep_runtimes = [
             r for r in all_live_runtimes
-            if (_get(r, "deployment") or "").upper() == dep_name.upper()
-            and not (_get(r, "name") or "").upper().startswith("CI_")
+            if (col(r, "deployment") or "").upper() == dep_name.upper()
+            and not (col(r, "name") or "").upper().startswith("CI_")
         ]
-        seen = {(_get(r, "name") or "").upper() for r in dep_runtimes}
+        seen = {(col(r, "name") or "").upper() for r in dep_runtimes}
         for rt_cfg in dep_cfg.get("runtimes", []):
             if rt_cfg["name"].upper() not in seen and not runtime_is_url_managed(rt_cfg):
                 print(f"[live] Runtime {rt_cfg['name']} not found for role {conn['role'] if conn else '-'} "
                       "— will be created")
 
         for rt in dep_runtimes:
-            rt_name = _get(rt, "name")
-            rt_db = _get(rt, "database_name") or _get(rt, "database")
-            rt_schema = _get(rt, "schema_name") or _get(rt, "schema")
-            rt_status = _get(rt, "status") or "UNKNOWN"
+            rt_name = col(rt, "name")
+            rt_db = col(rt, "database_name") or col(rt, "database")
+            rt_schema = col(rt, "schema_name") or col(rt, "schema")
+            rt_status = col(rt, "status") or "UNKNOWN"
 
-            rt_desc = describe_runtime(rt_name, rt_db, rt_schema, conn)
+            rt_desc = describe_runtime(rt_name, rt_db, rt_schema, **conn)
 
             rt_entry = {
                 "name": rt_name,
                 "database": rt_db,
                 "schema": rt_schema,
                 "status": rt_status,
-                "node_type": _get(rt, "node_type") or "",
-                "min_nodes": int(_get(rt, "min_nodes") or 0),
-                "max_nodes": int(_get(rt, "max_nodes") or 0),
-                "execute_as_role": (_get(rt_desc, "execute_as_role") if rt_desc else _get(rt, "execute_as_role")) or "",
-                "display_name": _get(rt, "display_name") or "",
-                "comment": _get(rt, "comment") or "",
+                "node_type": col(rt, "node_type") or "",
+                "min_nodes": int(col(rt, "min_nodes") or 0),
+                "max_nodes": int(col(rt, "max_nodes") or 0),
+                "execute_as_role": (col(rt_desc, "execute_as_role") if rt_desc else col(rt, "execute_as_role")) or "",
+                "display_name": col(rt, "display_name") or "",
+                "comment": col(rt, "comment") or "",
                 "network_rules": get_network_rules_for_runtime(rt_name, rt_db, rt_schema, conn),
                 "connectors": [],
             }
 
             rt_connectors = [
                 c for c in all_live_connectors
-                if (_get(c, "runtime") or "").upper() == rt_name.upper()
-                and (_get(c, "database_name") or "").upper() == rt_db.upper()
-                and (_get(c, "schema_name") or "").upper() == rt_schema.upper()
+                if (col(c, "runtime") or "").upper() == rt_name.upper()
+                and (col(c, "database_name") or "").upper() == rt_db.upper()
+                and (col(c, "schema_name") or "").upper() == rt_schema.upper()
             ]
 
             for c in rt_connectors:
-                c_name = _get(c, "name")
-                c_database = _get(c, "database_name") or rt_db
-                c_schema = _get(c, "schema_name") or rt_schema
+                c_name = col(c, "name")
+                c_database = col(c, "database_name") or rt_db
+                c_schema = col(c, "schema_name") or rt_schema
                 live_params = {}
                 try:
                     config_json = get_connector_config(c_name, c_database, c_schema, **conn)
                     live_params = _extract_connector_params(config_json)
                 except Exception as e:
-                    print(f"[live] Could not fetch config for connector {c_name}: {e}", file=sys.stderr)
+                    print(f"[live] Could not fetch config for connector {c_name}: {format_safe_exception(e)}", file=sys.stderr)
                 rt_entry["connectors"].append({
                     "name": c_name,
-                    "definition": _get(c, "connector_definition") or "",
-                    "status": _get(c, "status") or "UNKNOWN",
-                    "display_name": _get(c, "display_name") or "",
-                    "comment": _get(c, "comment") or "",
+                    "definition": col(c, "connector_definition") or "",
+                    "status": col(c, "status") or "UNKNOWN",
+                    "display_name": col(c, "display_name") or "",
+                    "comment": col(c, "comment") or "",
                     "parameters": live_params,
                 })
 
@@ -303,11 +257,10 @@ def build_live_state(config_path, conn=None):
             if skip_nifi:
                 rt_entry["nifi"] = None
             elif rt_status.upper() == "ACTIVE" and (nifi_pat or has_nifi_auth):
-                server_url = (_get(rt_desc, "server_url") if rt_desc else None) or ""
-                if not server_url and rt_cfg_match:
-                    server_url = rt_cfg_match.get("url", "")
-                if server_url:
-                    runtime_api_url = nifi_api_url(server_url)
+                runtime_api_url = get_runtime_url(
+                    rt_name, rt_db, rt_schema, url=(rt_cfg_match or {}).get("url"), row=rt_desc or {}, **conn
+                )
+                if runtime_api_url:
                     try:
                         with nifi_session(rt_cfg_match or {"name": rt_name}, runtime_api_url):
                             rt_entry["nifi"] = describe_nifi_state(
@@ -316,12 +269,11 @@ def build_live_state(config_path, conn=None):
                                     rt_cfg_match.get("root_parameter_context") if rt_cfg_match else None),
                             )
                     except Exception as e:
-                        print(f"[live] NiFi API error for {rt_name}: {e}", file=sys.stderr)
-                        rt_entry["nifi"] = {"error": str(e)}
+                        print(f"[live] NiFi API error for {rt_name}: {format_safe_exception(e)}", file=sys.stderr)
+                        rt_entry["nifi"] = {"error": format_safe_exception(e)}
                 else:
                     rt_entry["nifi"] = {"error": "No server URL available"}
             else:
-                reason = "suspended" if rt_status.upper() == "SUSPENDED" else "no PAT"
                 rt_entry["nifi"] = None
 
             dep_entry["runtimes"].append(rt_entry)
@@ -338,7 +290,7 @@ def main():
 
     config_path = sys.argv[1]
     config = load_config(config_path)
-    conn = None if all_configured_runtimes_are_url_managed(config) else _conn()
+    conn = None if all_configured_runtimes_are_url_managed(config) else conn_from_env()
     # stdout is the machine-readable JSON contract consumed by diff_live.py.
     # Route diagnostics from nested reconciliation helpers to stderr.
     with redirect_stdout(sys.stderr):

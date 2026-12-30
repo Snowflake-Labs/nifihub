@@ -24,7 +24,8 @@ import os
 import subprocess
 import sys
 
-import yaml
+from environment_config import load_config
+from safe_exceptions import format_safe_exception
 
 
 def _last_success_sha():
@@ -75,7 +76,7 @@ def _last_success_sha():
         print("[detect] No clean success found — full reconciliation needed")
         return None
     except Exception as e:
-        print(f"[detect] Could not query last success: {e}")
+        print(f"[detect] Could not query last success: {format_safe_exception(e)}")
     return None
 
 
@@ -112,8 +113,7 @@ def main(output_path=None):
         config_env = parts[1]
 
         try:
-            with open(filepath) as f:
-                cfg = yaml.safe_load(f) or {}
+            cfg = load_config(filepath)
         except Exception:
             continue
 
@@ -139,9 +139,4 @@ def main(output_path=None):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 1 and sys.argv[1] == "--base-sha-only":
-        base = _diff_base()
-        print(base, end="")
-    else:
-        out = sys.argv[1] if len(sys.argv) > 1 else None
-        main(out)
+    main(sys.argv[1] if len(sys.argv) > 1 else None)

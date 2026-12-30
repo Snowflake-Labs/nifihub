@@ -18,8 +18,8 @@ import re
 
 import nipyapi
 
-from manage_assets import ensure_asset, validate_asset_specs
-from manage_parameters import _SECRET_RE, append_inherited_contexts, apply_parameter_plan, resolve_value
+from environment_config import resolve_value, root_parameter_context_problems
+from manage_parameters import append_inherited_contexts, apply_parameter_plan, ensure_asset
 from safe_exceptions import format_safe_exception
 
 
@@ -31,31 +31,15 @@ def _fail(message):
     raise RuntimeError(f"[root-parameter-context] {message}")
 
 
-def _validate_spec(spec):
-    assets = spec.get("assets") or []
-    parameters = spec.get("parameters") or {}
-    validate_asset_specs(assets, "root process group")
-    overlap = sorted({a["parameter"] for a in assets} & set(parameters))
-    if overlap:
-        _fail("Parameters cannot also be asset targets in root process group: " + ", ".join(overlap))
-    if any(v is not None and _SECRET_RE.fullmatch(str(v)) for v in parameters.values()):
-        _fail("root_parameter_context.parameters are stored as non-sensitive NiFi parameters; "
-              "use a provided parameter context for secrets")
-
-
 def _root_context_id():
     """The root process group's parameter context, creating and attaching one if it has none."""
-    root_pg = nipyapi.canvas.get_process_group(nipyapi.canvas.get_root_pg_id(), "id")
-    if root_pg.component.parameter_context:
-        return root_pg.component.parameter_context.id
-    context = nipyapi.parameters.get_parameter_context(ROOT_PARAMETER_CONTEXT_NAME, identifier_type="name", greedy=False)
-    if isinstance(context, list):
-        _fail(f"Several parameter contexts are named '{ROOT_PARAMETER_CONTEXT_NAME}'")
+    root_pg_id = nipyapi.canvas.get_root_pg_id()
+    bound = nipyapi.parameters.get_process_group_parameter_context(root_pg_id, identifier_type="id")
+    if bound:
+        return bound.id
     try:
-        if context is None:
-            context = nipyapi.parameters.create_parameter_context(ROOT_PARAMETER_CONTEXT_NAME)
-            print(f"[root-parameter-context] Created parameter context '{ROOT_PARAMETER_CONTEXT_NAME}' (id={context.id})")
-        nipyapi.parameters.assign_context_to_process_group(root_pg, context.id, identifier_type="id")
+        context = nipyapi.parameters.ensure_parameter_context(ROOT_PARAMETER_CONTEXT_NAME)
+        nipyapi.parameters.assign_context_to_process_group(root_pg_id, context.id, identifier_type="id")
     except Exception as exc:
         _fail(f"Failed to set up '{ROOT_PARAMETER_CONTEXT_NAME}' on the root process group: {format_safe_exception(exc)}")
     print(f"[root-parameter-context] Attached parameter context '{ROOT_PARAMETER_CONTEXT_NAME}' to root process group")
@@ -90,7 +74,9 @@ def reconcile_root_parameter_context(spec, provider_context_names=None):
     """Bring the root process group's own parameter context to the declared state."""
     if not spec:
         return
-    _validate_spec(spec)
+    problems = root_parameter_context_problems(spec)
+    if problems:
+        _fail("; ".join(problems))
     parameters = spec.get("parameters") or {}
     assets = spec.get("assets") or []
 
@@ -106,7 +92,9 @@ def reconcile_root_parameter_context(spec, provider_context_names=None):
 
     plan = nipyapi.parameters.plan_parameter_changes(
         context_id,
-        shadow={k: resolve_value(v) for k, v in parameters.items()},
-        shadow_assets={a["parameter"]: ensure_asset(context_id, a) for a in assets},
+        target_values={
+            **{k: resolve_value(v) for k, v in parameters.items()},
+            **{a["parameter"]: ensure_asset(context_id, a) for a in assets},
+        },
     )
     apply_parameter_plan(plan, _LABEL)

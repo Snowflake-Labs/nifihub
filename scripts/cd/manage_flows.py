@@ -19,8 +19,9 @@ import os
 
 import nipyapi
 
-from manage_parameters import resolve_value
+from environment_config import resolve_value
 from safe_exceptions import format_safe_exception
+from setup_registry_client import find_registry_client
 
 
 def nifi_api_url(url):
@@ -106,12 +107,8 @@ def find_flow_pg_by_name(pg_name):
 
     The groups directly under root are the flows NiFi Hub manages.
     """
-    return nipyapi.utils.resolve_entity(
-        pg_name,
-        lambda name, identifier_type, greedy: nipyapi.utils.filter_obj(
-            nipyapi.canvas.list_all_process_groups("root", descendants=False), name, identifier_type, greedy=greedy),
-        nipyapi.nifi.ProcessGroupEntity, strict="ambiguous", greedy=False, identifier_type="name",
-    )
+    return nipyapi.canvas.get_process_group(
+        pg_name, greedy=False, parent_pg="root", descendants=False, strict="ambiguous")
 
 
 def reconcile_flows(flows, registry_client_name):
@@ -121,10 +118,7 @@ def reconcile_flows(flows, registry_client_name):
     must change version has its local changes reverted first, as NiFi requires;
     a flow already at its version keeps them (service bindings are local changes).
     """
-    rc = nipyapi.utils.resolve_entity(
-        registry_client_name, nipyapi.versioning.get_registry_client,
-        nipyapi.nifi.FlowRegistryClientEntity, greedy=False, identifier_type="name",
-    )
+    rc = find_registry_client(registry_client_name, required=True)
 
     for flow_spec in flows:
         pg_name, bucket, flow_name = flow_spec["name"], flow_spec["bucket"], flow_spec["flow"]

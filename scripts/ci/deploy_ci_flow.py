@@ -37,9 +37,10 @@ import requests
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "cd"))
 
 import nipyapi
-import yaml
 
+from environment_config import load_config
 from manage_flows import nifi_session
+from safe_exceptions import format_safe_exception
 from nifi_runtime import apply_flow, provider_context_names
 
 
@@ -53,6 +54,14 @@ def resolve_nar_url(url):
         base = f"{server}/{repo}/releases/download"
         return base + "/" + url[len(prefix):]
     return url
+
+
+def _save_nar(resp, filename):
+    tmp = tempfile.NamedTemporaryFile(suffix=".nar", delete=False)
+    tmp.write(resp.content)
+    tmp.close()
+    print(f"[ci-deploy] Downloaded {filename} ({len(resp.content)} bytes)", file=sys.stderr)
+    return tmp.name, filename
 
 
 def download_nar(url):
@@ -92,22 +101,13 @@ def download_nar(url):
                 redirect_url = resp.headers["Location"]
                 resp = requests.get(redirect_url, timeout=120)
             resp.raise_for_status()
-            tmp = tempfile.NamedTemporaryFile(suffix=".nar", delete=False)
-            tmp.write(resp.content)
-            tmp.close()
-            print(f"[ci-deploy] Downloaded {asset_name} ({len(resp.content)} bytes)", file=sys.stderr)
-            return tmp.name, asset_name
+            return _save_nar(resp, asset_name)
     if "github.com" in url and token:
         headers["Authorization"] = f"token {token}"
     print(f"[ci-deploy] Downloading NAR: {url}", file=sys.stderr)
     resp = requests.get(url, headers=headers, allow_redirects=True, timeout=120)
     resp.raise_for_status()
-    filename = url.split("/")[-1]
-    tmp = tempfile.NamedTemporaryFile(suffix=".nar", delete=False)
-    tmp.write(resp.content)
-    tmp.close()
-    print(f"[ci-deploy] Downloaded {filename} ({len(resp.content)} bytes)", file=sys.stderr)
-    return tmp.name, filename
+    return _save_nar(resp, url.split("/")[-1])
 
 
 def upload_nars(nar_urls):
@@ -123,8 +123,7 @@ def upload_nars(nar_urls):
 
 
 def deploy(flow_path, config_path, runtime_url, pat):
-    with open(config_path) as f:
-        config = yaml.safe_load(f)
+    config = load_config(config_path)
 
     with nifi_session(config, runtime_url, pat=pat):
         upload_nars(config.get("nars"))
@@ -159,9 +158,7 @@ def main():
                 f.write(pg_id)
         print(pg_id)
     except Exception as exc:
-        print(f"[ci-deploy] Failed: {exc}", file=sys.stderr)
-        import traceback
-        traceback.print_exc()
+        print(f"[ci-deploy] Failed: {format_safe_exception(exc)}", file=sys.stderr)
         sys.exit(1)
 
 

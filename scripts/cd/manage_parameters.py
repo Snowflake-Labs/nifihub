@@ -14,38 +14,22 @@
 # limitations under the License.
 
 #!/usr/bin/env python3
-import json
-import os
-import re
-
 import nipyapi
 
-from manage_assets import ensure_asset, validate_asset_specs
-
-_SECRET_RE = re.compile(r'^\$\{\{\s*secrets\.(\w+)\s*\}\}$')
-_VAR_RE = re.compile(r'^\$\{\{\s*vars\.(\w+)\s*\}\}$')
+from environment_config import asset_spec_problems, resolve_value
+from safe_exceptions import format_safe_exception
 
 
-def _gh_env(variable):
+def ensure_asset(context_id, asset_spec):
+    """Return the context's asset with the spec's name, downloading and uploading it if absent."""
     try:
-        return json.loads(os.environ.get(variable, "{}"))
-    except json.JSONDecodeError:
-        return {}
+        result = nipyapi.ci.upload_asset(context_id=context_id, url=asset_spec["url"], filename=asset_spec["name"])
+    except Exception as exc:
+        raise RuntimeError(f"[assets] Asset '{asset_spec['name']}': {format_safe_exception(exc)}") from None
+    action = "Uploaded" if result["uploaded"] == "true" else "Using existing"
+    print(f"[assets] {action} asset '{result['asset_name']}' in '{result['context_name']}'")
+    return {"id": result["asset_id"], "name": result["asset_name"]}
 
-
-def resolve_value(value):
-    """Resolve ${{ secrets.NAME }} and ${{ vars.NAME }} references from GitHub Environment."""
-    if value is None:
-        return None
-    s = str(value)
-    for pattern, variable, kind in ((_SECRET_RE, "GH_SECRETS_JSON", "Secret"), (_VAR_RE, "GH_VARS_JSON", "Variable")):
-        m = pattern.match(s)
-        if m:
-            resolved = _gh_env(variable).get(m.group(1))
-            if resolved is None:
-                raise RuntimeError(f"{kind} '{m.group(1)}' not found in GitHub Environment ({variable})")
-            return resolved
-    return s
 
 
 def append_inherited_contexts(context_id, context_names):
@@ -68,7 +52,7 @@ def apply_parameter_plan(plan, label):
         print(f"[params] {label}: all parameters up-to-date")
         return
     for entry in changed:
-        print(f"[params]   {entry['action'].lower()} '{entry['parameter']}' in '{entry['context']}'")
+        print(f"[params]   {entry['action'].lower()}: {entry['detail']}")
     contexts = nipyapi.parameters.apply_parameter_changes(plan)
     print(f"[params] {label}: {len(changed)} change(s) in {len(contexts)} context(s)")
 
@@ -78,10 +62,12 @@ def reconcile_flow_parameter_state(pg_id, pg_name, parameters=None, overrides=No
 
     inherit: provider context names to add to the flow context's inheritance.
     parameters: values written where each parameter is defined.
-    overrides: values written in the flow's own context, shadowing inherited ones.
+    overrides: values written in the flow's own context, overriding inherited ones.
     assets: specs whose files are uploaded to, and bound in, the context defining the parameter.
 
-    A declared parameter the contexts do not define fails the flow before anything is written.
+    Inherited contexts are appended and assets uploaded and bound before the
+    plan is checked; a plan error, such as a declared parameter the contexts do
+    not define, means no parameter values are written for the flow.
     """
     parameters, overrides, assets, inherit = parameters or {}, overrides or {}, assets or [], inherit or []
     if not (parameters or overrides or assets or inherit):
@@ -91,10 +77,9 @@ def reconcile_flow_parameter_state(pg_id, pg_name, parameters=None, overrides=No
     if not pc_ref:
         raise RuntimeError(f"[params] {label} declares parameters but has no parameter context")
 
-    validate_asset_specs(assets, label)
-    both = sorted({a["parameter"] for a in assets} & set(parameters))
-    if both:
-        raise RuntimeError(f"[params] {label}: parameters cannot also be asset targets: {', '.join(both)}")
+    problems = asset_spec_problems(assets, parameters)
+    if problems:
+        raise RuntimeError(f"[params] {label}: " + "; ".join(problems))
 
     if inherit:
         append_inherited_contexts(pc_ref.id, inherit)
@@ -107,8 +92,7 @@ def reconcile_flow_parameter_state(pg_id, pg_name, parameters=None, overrides=No
 
     plan = nipyapi.parameters.plan_parameter_changes(
         pc_ref.id,
-        values={k: resolve_value(v) for k, v in parameters.items()},
-        shadow={k: resolve_value(v) for k, v in overrides.items()},
-        assets=bindings,
+        owner_values={**{k: resolve_value(v) for k, v in parameters.items()}, **bindings},
+        target_values={k: resolve_value(v) for k, v in overrides.items()},
     )
     apply_parameter_plan(plan, label)

@@ -14,15 +14,9 @@
 # limitations under the License.
 
 #!/usr/bin/env python3
-import argparse
-import json
 
 
-from snowflake_sql import describe, snow_sql
-
-
-def fqn(database, schema, name):
-    return f"{database}.{schema}.{name}"
+from snowflake_sql import SnowflakeNotFound, describe, fqn, snow_sql, sql_string
 
 
 REGISTRY_NR_BASE_NAME = "OPENFLOW_NIFIHUB_REGISTRY_NR"
@@ -38,7 +32,7 @@ def eai_name_for_runtime(runtime_name):
 
 
 def create_network_rule(name, rule_type, mode, values, database, schema, **kwargs):
-    value_list = ", ".join(f"'{v}'" for v in values)
+    value_list = ", ".join(sql_string(v) for v in values)
     sql = (
         f"CREATE OR REPLACE NETWORK RULE {fqn(database, schema, name)} "
         f"TYPE = {rule_type} MODE = {mode} VALUE_LIST = ({value_list})"
@@ -49,7 +43,7 @@ def create_network_rule(name, rule_type, mode, values, database, schema, **kwarg
 
 
 def alter_network_rule(name, values, database, schema, **kwargs):
-    value_list = ", ".join(f"'{v}'" for v in values)
+    value_list = ", ".join(sql_string(v) for v in values)
     sql = (
         f"ALTER NETWORK RULE IF EXISTS {fqn(database, schema, name)} SET "
         f"VALUE_LIST = ({value_list})"
@@ -64,6 +58,18 @@ def drop_network_rule(name, database, schema, **kwargs):
     print(f"[eai] Dropping network rule {name}...")
     snow_sql(sql, database=database, schema=schema, **kwargs)
     print(f"[eai] Dropped network rule {name}")
+
+
+def describe_network_rule(nr_fqn, **kwargs):
+    return describe(f"DESCRIBE NETWORK RULE {nr_fqn}", **kwargs)
+
+
+def describe_eai(name, **kwargs):
+    """The EAI's DESCRIBE rows, or None when it does not exist; other failures raise."""
+    try:
+        return snow_sql(f"DESCRIBE EXTERNAL ACCESS INTEGRATION {name}", **kwargs) or []
+    except SnowflakeNotFound:
+        return None
 
 
 def eai_exists(name, **kwargs):
@@ -129,61 +135,3 @@ def delete_runtime_eai(runtime_name, custom_network_rules, database, schema, **k
     drop_network_rule(registry_nr, database, schema, **kwargs)
     for nr in (custom_network_rules or []):
         drop_network_rule(namespaced_nr_name(runtime_name, nr["name"]), database, schema, **kwargs)
-
-
-def create_all(network_rules, eais, database, schema, **kwargs):
-    for nr in (network_rules or []):
-        create_network_rule(
-            nr["name"], nr["type"], nr["mode"], nr["values"],
-            database, schema, **kwargs
-        )
-    for eai in (eais or []):
-        if isinstance(eai.get("network_rule"), list):
-            create_eai(eai["name"], [fqn(database, schema, nr) for nr in eai["network_rule"]], database, schema, **kwargs)
-        else:
-            create_eai(eai["name"], [fqn(database, schema, eai["network_rule"])], database, schema, **kwargs)
-
-
-def delete_all(eais, network_rules, **kwargs):
-    for eai in (eais or []):
-        drop_eai(eai["name"], **kwargs)
-    for nr in (network_rules or []):
-        drop_network_rule(nr["name"], **kwargs)
-
-
-def main():
-    parser = argparse.ArgumentParser(description="Manage EAIs and network rules")
-    parser.add_argument("action", choices=["create", "delete"])
-    parser.add_argument("--config", required=True, help="JSON config for network rules and EAIs")
-    parser.add_argument("--database", required=True)
-    parser.add_argument("--schema", required=True)
-    parser.add_argument("--account-url", required=True)
-    parser.add_argument("--pat", required=True)
-    parser.add_argument("--user", required=True)
-    parser.add_argument("--role", required=True)
-    args = parser.parse_args()
-
-    config = json.loads(args.config)
-    conn = {
-        "account_url": args.account_url,
-        "pat": args.pat,
-        "user": args.user,
-        "role": args.role,
-    }
-
-    if args.action == "create":
-        create_all(
-            config.get("network_rules", []),
-            config.get("external_access_integrations", []),
-            args.database, args.schema, **conn
-        )
-    elif args.action == "delete":
-        delete_all(
-            config.get("external_access_integrations", []),
-            config.get("network_rules", []),
-            database=args.database, schema=args.schema, **conn
-        )
-
-
-if __name__ == "__main__":
-    main()
