@@ -63,8 +63,10 @@ def setup(name, properties, type_override=None):
         nipyapi.versioning.delete_registry_client(existing)
         existing = None
     if existing:
-        cleared = [k for k in (existing.component.properties or {}) if k not in properties]
-        print(f"[registry] Updating Flow Registry Client '{name}' (clearing {cleared})...")
+        live = existing.component.properties or {}
+        cleared = [k for k, v in live.items() if v is not None and k not in properties]
+        print(f"[registry] Updating Flow Registry Client '{name}'"
+              + (f" (clearing {cleared})" if cleared else "") + "...")
         return nipyapi.versioning.update_registry_client(
             existing, properties={**{k: None for k in cleared}, **properties}
         )
