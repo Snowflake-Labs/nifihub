@@ -367,21 +367,14 @@ jobs:
               if (resultFile) {
                 try {
                   const xml = fs.readFileSync(resultFile, 'utf8');
-                  const suiteMatch = xml.match(/<testsuite[^>]*?\btests="(\d+)"[^>]*?\bfailures="(\d+)"[^>]*?\berrors="(\d+)"[^>]*?\bskipped="(\d+)"/);
-                  if (suiteMatch) {
-                    const total = parseInt(suiteMatch[1]);
-                    testsFailed = parseInt(suiteMatch[2]);
-                    testsErrors = parseInt(suiteMatch[3]);
-                    testsSkipped = parseInt(suiteMatch[4]);
-                    testsPassed = total - testsFailed - testsErrors - testsSkipped;
-                  } else {
-                    const fallback = xml.match(/<testsuite[^>]*?\btests="(\d+)"[^>]*?\bfailures="(\d+)"[^>]*?\berrors="(\d+)"/);
-                    if (fallback) {
-                      testsPassed = parseInt(fallback[1]) - parseInt(fallback[2]) - parseInt(fallback[3]);
-                      testsFailed = parseInt(fallback[2]);
-                      testsErrors = parseInt(fallback[3]);
-                    }
-                  }
+                  // Read each count on its own: pytest writes the testsuite
+                  // attributes as errors, failures, skipped, tests.
+                  const suite = (xml.match(/<testsuite\b[^>]*>/) || [''])[0];
+                  const count = (name) => parseInt((suite.match(new RegExp(`\\b${name}="(\\d+)"`)) || [0, 0])[1]);
+                  testsFailed = count('failures');
+                  testsErrors = count('errors');
+                  testsSkipped = count('skipped');
+                  testsPassed = count('tests') - testsFailed - testsErrors - testsSkipped;
                   testcases = [...xml.matchAll(/<testcase\s+[^>]*?classname="([^"]*)"[^>]*?name="([^"]*)"[^>]*?(?:\/>|>([\s\S]*?)<\/testcase>)/g)];
                 } catch (e) {}
               }
