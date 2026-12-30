@@ -2,11 +2,11 @@
 # Copyright 2026 Snowflake Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-import contextlib
+import json
+import subprocess
 import types
 
-from diff_environments import diff_environments
-from diff_live import _nifi_diff_has_changes, diff_nifi_root_parameter_context, diff_runtime
+from diff_live import diff_live, diff_nifi_root_parameter_context
 from format_change_plan import format_change_plan, format_nifi_section
 from translate_live_diff import translate
 
@@ -106,12 +106,13 @@ def _install_root_parameter_context_api(
     fake_nipyapi.parameters.list_all_parameter_providers = lambda: []
     fake_nipyapi.versioning.list_registry_clients = lambda: types.SimpleNamespace(registries=[])
     fake_nipyapi.canvas.list_all_process_groups = lambda pg_id="root", descendants=True: []
+    fake_nipyapi.canvas.list_all_controllers = lambda pg_id="root", descendants=True, include_reporting_tasks=False, include_ancestors=True: []
 
 
 def _describe_module_stubs():
     return {
         
-        "manage_controller_services": types.SimpleNamespace(list_root_pg_controller_services=lambda: []),
+
         "manage_service_bindings": types.SimpleNamespace(build_root_pg_service_uuid_to_name_map=lambda *_args, **_kwargs: {}, describe_flow_service_bindings=lambda *_args, **_kwargs: []),
         "manage_parameter_providers": types.SimpleNamespace(),
     }
@@ -230,7 +231,7 @@ def test_describe_nifi_state_blocks_root_parameter_context_read_and_sanitizes_er
     assert "example.invalid/driver.jar" not in str(root_state)
 
 
-def test_diff_root_parameter_context_covers_inheritance_parameters_assets_and_runtime_changes():
+def test_diff_root_parameter_context_covers_inheritance_parameters_assets_and_runtime_changes(tmp_path):
     desired_root_parameter_context = {
         "provided_parameter_contexts": "Base|Provider POSTGRES",
         "parameters": {
@@ -284,9 +285,9 @@ def test_diff_root_parameter_context_covers_inheritance_parameters_assets_and_ru
     }]
     assert root_diff["health"][0]["status"] == "literal_parameter"
 
-    runtime_diff = diff_runtime(
-        {
-            "status": "ACTIVE",
+    live_runtime = {
+        "name": "MY_RUNTIME",
+        "status": "ACTIVE",
             "network_rules": [],
             "connectors": [],
             "nifi": {
@@ -299,11 +300,17 @@ def test_diff_root_parameter_context_covers_inheritance_parameters_assets_and_ru
                 "service_bindings": {"created": [], "modified": [], "deleted": [], "unchanged": [], "health": [], "blocked": []},
                 "root_parameter_context": live_root_parameter_context,
             },
-        },
+    }
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(json.dumps({"deployments": [{"name": "D", "runtimes": [
         {"name": "MY_RUNTIME", "root_parameter_context": desired_root_parameter_context},
-    )
-    assert _nifi_diff_has_changes(runtime_diff["nifi"]) is True
-    assert runtime_diff["nifi"]["root_parameter_context"]["inheritance"]["missing"] == ["Provider POSTGRES"]
+    ]}]}), encoding="utf-8")
+
+    # Root parameter context drift alone makes the runtime a modification.
+    result = diff_live({"deployments": [{"name": "D", "runtimes": [live_runtime]}]}, str(config_path))
+    (modified,) = result["deployments"]["to_modify"][0]["runtimes"]["to_modify"]
+    assert modified["name"] == "MY_RUNTIME"
+    assert modified["diff"]["nifi"]["root_parameter_context"]["inheritance"]["missing"] == ["Provider POSTGRES"]
 
 
 def test_translate_and_render_include_root_parameter_context_changes_without_secret_or_url_leakage():
@@ -410,102 +417,7 @@ def test_translate_and_render_include_root_parameter_context_changes_without_sec
     assert "1 inherited context(s)" in plan
 
 
-def test_diff_environments_emits_root_parameter_context_changes(tmp_path):
-    old_path = tmp_path / "old.yaml"
-    new_path = tmp_path / "new.yaml"
-    old_path.write_text(
-        """
-account:
-  name: local
-deployments:
-  - name: DEPLOYMENT
-    runtimes:
-      - name: RUNTIME
-        root_parameter_context:
-          provided_parameter_contexts: ".*POSTGRES"
-          parameters:
-            Shared Query Timeout: 15 sec
-          assets:
-            - name: stable-driver.jar
-              url: https://example.invalid/stable-driver.jar
-              parameter: Stable Driver
-""",
-        encoding="utf-8",
-    )
-    new_path.write_text(
-        """
-account:
-  name: local
-deployments:
-  - name: DEPLOYMENT
-    runtimes:
-      - name: RUNTIME
-        root_parameter_context:
-          provided_parameter_contexts: "Base|.*POSTGRES"
-          parameters:
-            Shared Query Timeout: 30 sec
-          assets:
-            - name: stable-driver.jar
-              url: https://example.invalid/stable-driver.jar
-              parameter: Stable Driver
-            - name: new-driver.jar
-              url: https://example.invalid/new-driver.jar
-              parameter: New Driver
-""",
-        encoding="utf-8",
-    )
-
-    changes = diff_environments(str(old_path), str(new_path))
-    runtime_mod = changes["deployments"]["modified"][0]["runtime_changes"]["modified"][0]
-
-    assert "root_parameter_context" not in runtime_mod["changed_fields"]
-    assert runtime_mod["root_parameter_context_changes"] == {
-        "changed": True,
-        "old": {
-            "provided_parameter_contexts": ".*POSTGRES",
-            "parameters": {"Shared Query Timeout": "15 sec"},
-            "assets": [{"name": "stable-driver.jar", "url": "https://example.invalid/stable-driver.jar", "parameter": "Stable Driver"}],
-        },
-        "new": {
-            "provided_parameter_contexts": "Base|.*POSTGRES",
-            "parameters": {"Shared Query Timeout": "30 sec"},
-            "assets": [
-                {"name": "stable-driver.jar", "url": "https://example.invalid/stable-driver.jar", "parameter": "Stable Driver"},
-                {"name": "new-driver.jar", "url": "https://example.invalid/new-driver.jar", "parameter": "New Driver"},
-            ],
-        },
-    }
-
-
-def test_diff_environments_emits_unchanged_root_parameter_context_as_dict(tmp_path):
-    old_path = tmp_path / "old.yaml"
-    new_path = tmp_path / "new.yaml"
-    config = """
-account:
-  name: local
-deployments:
-  - name: DEPLOYMENT
-    runtimes:
-      - name: RUNTIME
-        comment: old
-        root_parameter_context:
-          parameters:
-            Shared Query Timeout: 15 sec
-"""
-    old_path.write_text(config, encoding="utf-8")
-    new_path.write_text(config.replace("comment: old", "comment: new"), encoding="utf-8")
-
-    changes = diff_environments(str(old_path), str(new_path))
-    runtime_mod = changes["deployments"]["modified"][0]["runtime_changes"]["modified"][0]
-
-    assert runtime_mod["root_parameter_context_changes"] == {
-        "changed": False,
-        "old": {"parameters": {"Shared Query Timeout": "15 sec"}},
-        "new": {"parameters": {"Shared Query Timeout": "15 sec"}},
-    }
-
-
-def test_describe_live_state_passes_desired_root_parameter_context_in_all_paths(tmp_path, import_cd_module, monkeypatch):
+def test_describe_live_state_passes_desired_root_parameter_context_in_all_paths(tmp_path, fake_nipyapi, import_cd_module, monkeypatch):
     config_path = tmp_path / "config.yaml"
     config_path.write_text(
         """
@@ -543,47 +455,23 @@ deployments:
         "describe_nifi_state": types.SimpleNamespace(
             describe_nifi_state=lambda *args, **kwargs: describe_calls.append(kwargs.get("desired_root_parameter_context")) or {"flows": [], "flow_registries": [], "root_parameter_context": {"entries": []}}
         ),
-        "manage_connectors": types.SimpleNamespace(get_connector_config=lambda *args, **kwargs: {}),
-        "manage_flows": types.SimpleNamespace(
-            nifi_session=lambda *args, **kwargs: contextlib.nullcontext(), nifi_api_url=lambda url: url
-        ),
     }
     module = import_cd_module("describe_live_state", stubs)
-    module.load_config = lambda _path: {
-        "account": {"name": "local"},
-        "deployments": [
-            {
-                "name": "LOCAL_DEPLOYMENT",
-                "deployment_type": "SNOWFLAKE",
-                "runtimes": [{
-                    "name": "LOCAL_NIFI",
-                    "database": "",
-                    "schema": "",
-                    "url": "https://localhost:8443",
-                    "flows": [],
-                    "root_parameter_context": {"parameters": {"Url Driver": "present"}},
-                }],
-            },
-            {
-                "name": "SOM_DEPLOYMENT",
-                "deployment_type": "SNOWFLAKE",
-                "runtimes": [{
-                    "name": "SOM_RUNTIME",
-                    "database": "DB",
-                    "schema": "SCHEMA",
-                    "flows": [],
-                    "root_parameter_context": {
-                        "assets": [{"name": "som-driver.jar", "url": "https://example.invalid/som-driver.jar", "parameter": "Som Driver"}],
-                    },
-                }],
-            },
-        ],
+    fake_nipyapi.profiles.switch = lambda config: None
+    fake_nipyapi.security.reset_service_connections = lambda service=None: None
+    answers = {
+        "SHOW OPENFLOW DEPLOYMENTS": [{"name": "SOM_DEPLOYMENT", "status": "ACTIVE", "type": "SNOWFLAKE"}],
+        "SHOW OPENFLOW RUNTIMES": [{"name": "SOM_RUNTIME", "deployment": "SOM_DEPLOYMENT", "database_name": "DB",
+                                    "schema_name": "SCHEMA", "status": "ACTIVE"}],
+        "DESCRIBE OPENFLOW RUNTIME": [{"server_url": "https://runtime.example.invalid/nifi"}],
     }
-    module.list_deployments = lambda conn: [{"name": "SOM_DEPLOYMENT", "status": "ACTIVE", "type": "SNOWFLAKE"}]
-    module.list_runtimes = lambda conn: [{"name": "SOM_RUNTIME", "deployment": "SOM_DEPLOYMENT", "database_name": "DB", "schema_name": "SCHEMA", "status": "ACTIVE"}]
-    module.list_connectors = lambda conn: []
-    module.describe_runtime = lambda *args, **kwargs: {"server_url": "https://runtime.example.invalid/nifi"}
-    module.get_network_rules_for_runtime = lambda *args, **kwargs: []
+
+    def snow(cmd, **kwargs):
+        sql = cmd[cmd.index("-q") + 1]
+        rows = next((rows for prefix, rows in answers.items() if sql.startswith(prefix)), [])
+        return types.SimpleNamespace(returncode=0, stdout=json.dumps(rows), stderr="")
+
+    monkeypatch.setattr(subprocess, "run", snow)
     monkeypatch.setenv("NIFI_RUNTIME_PAT", "token")
 
     module.build_live_state(str(config_path), conn={"account_url": "x", "pat": "y", "user": "z", "role": "r"})

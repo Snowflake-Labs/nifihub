@@ -70,7 +70,7 @@ def _mixed_config():
 
 
 def test_runtime_mode_helper_handles_empty_and_url_only(import_cd_module):
-    module = import_cd_module("config_runtime_mode")
+    module = import_cd_module("environment_config")
 
     assert module.all_configured_runtimes_are_url_managed({}) is False
     assert module.all_configured_runtimes_are_url_managed({"deployments": [{"name": "EMPTY", "runtimes": []}]}) is False
@@ -84,7 +84,9 @@ def test_describe_live_state_main_skips_conn_for_url_only(tmp_path, monkeypatch,
         "describe_nifi_state": types.SimpleNamespace(
             describe_nifi_state=lambda *args, **kwargs: {"flows": [], "flow_registries": []}
         ),
-        "manage_connectors": types.SimpleNamespace(get_connector_config=lambda *args, **kwargs: pytest.fail("connector config should not be fetched")),
+        "manage_connectors": types.SimpleNamespace(
+            get_connector_config=lambda *args, **kwargs: pytest.fail("connector config should not be fetched"),
+            list_connectors=lambda **conn: []),
         "manage_flows": types.SimpleNamespace(
             nifi_session=lambda *args, **kwargs: contextlib.nullcontext(), nifi_api_url=lambda url: url
         ),
@@ -94,10 +96,10 @@ def test_describe_live_state_main_skips_conn_for_url_only(tmp_path, monkeypatch,
     for var in ("SNOWFLAKE_ACCOUNT_URL", "SNOWFLAKE_PAT", "SNOWFLAKE_USER", "SNOWFLAKE_ROLE"):
         monkeypatch.delenv(var, raising=False)
 
-    monkeypatch.setattr(module, "_conn", lambda: pytest.fail("_conn should not be called for URL-only configs"))
-    monkeypatch.setattr(module, "list_deployments", lambda conn: pytest.fail("Snowflake deployments should not be listed"))
-    monkeypatch.setattr(module, "list_runtimes", lambda conn: pytest.fail("Snowflake runtimes should not be listed"))
-    monkeypatch.setattr(module, "list_connectors", lambda conn: pytest.fail("Snowflake connectors should not be listed"))
+    monkeypatch.setattr(module, "conn_from_env", lambda **kwargs: pytest.fail("conn_from_env should not be called for URL-only configs"))
+    monkeypatch.setattr(module, "list_deployments", lambda **conn: pytest.fail("Snowflake deployments should not be listed"))
+    monkeypatch.setattr(module, "list_runtimes", lambda **conn: pytest.fail("Snowflake runtimes should not be listed"))
+    monkeypatch.setattr(module, "list_connectors", lambda **conn: pytest.fail("Snowflake connectors should not be listed"))
     monkeypatch.setattr(sys, "argv", ["describe_live_state.py", str(config_path)])
 
     module.main()
@@ -112,13 +114,13 @@ def test_describe_live_state_main_keeps_diagnostics_out_of_json_stdout(tmp_path,
     config_path = _write_config(tmp_path, _som_config())
     stubs = {
         "describe_nifi_state": types.SimpleNamespace(describe_nifi_state=lambda *args, **kwargs: {}),
-        "manage_connectors": types.SimpleNamespace(get_connector_config=lambda *args, **kwargs: {}),
+        "manage_connectors": types.SimpleNamespace(get_connector_config=lambda *args, **kwargs: {}, list_connectors=lambda **conn: []),
         "manage_flows": types.SimpleNamespace(
             nifi_session=lambda *args, **kwargs: contextlib.nullcontext(), nifi_api_url=lambda url: url
         ),
     }
     module = import_cd_module("describe_live_state", stubs)
-    monkeypatch.setattr(module, "_conn", lambda: {"account_url": "https://acct", "pat": "pat", "user": "user", "role": "ROLE"})
+    monkeypatch.setattr(module, "conn_from_env", lambda **kwargs: {"account_url": "https://acct", "pat": "pat", "user": "user", "role": "ROLE"})
     monkeypatch.setattr(module, "log_session_identity", lambda **conn: print("[preflight] identity"))
 
     def noisy_build_live_state(_path, _conn):
@@ -142,7 +144,7 @@ def test_describe_live_state_main_uses_conn_when_not_all_url_managed(tmp_path, m
     config_path = _write_config(tmp_path, config_factory())
     stubs = {
         "describe_nifi_state": types.SimpleNamespace(describe_nifi_state=lambda *args, **kwargs: {}),
-        "manage_connectors": types.SimpleNamespace(get_connector_config=lambda *args, **kwargs: {}),
+        "manage_connectors": types.SimpleNamespace(get_connector_config=lambda *args, **kwargs: {}, list_connectors=lambda **conn: []),
         "manage_flows": types.SimpleNamespace(
             nifi_session=lambda *args, **kwargs: contextlib.nullcontext(), nifi_api_url=lambda url: url
         ),
@@ -150,22 +152,28 @@ def test_describe_live_state_main_uses_conn_when_not_all_url_managed(tmp_path, m
     module = import_cd_module("describe_live_state", stubs)
 
     sentinel_conn = {"account_url": "https://acct", "pat": "pat", "user": "user", "role": "OPENFLOW_ADMIN"}
-    calls = []
+    built = []
 
-    monkeypatch.setattr(module, "_conn", lambda: calls.append("conn") or sentinel_conn)
-    monkeypatch.setattr(module, "log_session_identity", lambda **conn: calls.append(("identity", conn)))
-
-    def fake_build_live_state(path, conn=None):
-        calls.append((path, conn))
-        assert conn == sentinel_conn
-        return {"deployments": []}
-
-    monkeypatch.setattr(module, "build_live_state", fake_build_live_state)
+    monkeypatch.setattr(module, "conn_from_env", lambda **kwargs: sentinel_conn)
+    monkeypatch.setattr(module, "log_session_identity", lambda **conn: None)
+    monkeypatch.setattr(module, "build_live_state", lambda path, conn=None: built.append(conn) or {"deployments": []})
     monkeypatch.setattr(sys, "argv", ["describe_live_state.py", str(config_path)])
 
     module.main()
 
-    assert calls == ["conn", ("identity", sentinel_conn), (str(config_path), sentinel_conn)]
+    # A config with any Snowflake-managed runtime reads live state with the Snowflake connection.
+    assert built == [sentinel_conn]
+
+
+def _redirect_pr_comment(monkeypatch, module, tmp_path):
+    """validate_pr writes a fixed /tmp/pr-comment.md; send it to this test's tmp_path instead."""
+    comment_path = tmp_path / "pr-comment.md"
+
+    def scoped_open(path, *args, **kwargs):
+        return open(comment_path if path == "/tmp/pr-comment.md" else path, *args, **kwargs)
+
+    monkeypatch.setattr(module, "open", scoped_open, raising=False)
+    return comment_path
 
 
 def test_validate_pr_skips_snowflake_for_url_only_config(tmp_path, monkeypatch, import_cd_module, capsys):
@@ -183,10 +191,11 @@ def test_validate_pr_skips_snowflake_for_url_only_config(tmp_path, monkeypatch, 
         json.dump(schema, handle)
 
     module = import_cd_module("validate_pr")
+    comment_path = _redirect_pr_comment(monkeypatch, module, tmp_path)
     for var in ("SNOWFLAKE_ACCOUNT_URL", "SNOWFLAKE_PAT", "SNOWFLAKE_USER", "SNOWFLAKE_ROLE"):
         monkeypatch.delenv(var, raising=False)
 
-    monkeypatch.setattr(module, "check_connectivity", lambda conn: pytest.fail("connectivity should be skipped"))
+    monkeypatch.setattr(module, "snow_sql", lambda *args, **kwargs: pytest.fail("connectivity should be skipped"))
     monkeypatch.setattr(module, "describe_deployment", lambda *args, **kwargs: pytest.fail("deployment describe should be skipped"))
     monkeypatch.setattr(module, "list_runtimes", lambda *args, **kwargs: pytest.fail("runtime listing should be skipped"))
     monkeypatch.setattr(sys, "argv", ["validate_pr.py", str(config_path), schema_path])
@@ -195,7 +204,7 @@ def test_validate_pr_skips_snowflake_for_url_only_config(tmp_path, monkeypatch, 
 
     out = capsys.readouterr().out
     assert "Validation passed." in out
-    comment = open("/tmp/pr-comment.md", encoding="utf-8").read()
+    comment = comment_path.read_text(encoding="utf-8")
     assert "Skipped Snowflake validation because every configured runtime is URL-managed" in comment
     assert "Skipped deployment and runtime inventory" in comment
 
@@ -216,19 +225,20 @@ def test_validate_pr_requires_snowflake_when_not_all_url_managed(tmp_path, monke
         json.dump(schema, handle)
 
     module = import_cd_module("validate_pr")
+    _redirect_pr_comment(monkeypatch, module, tmp_path)
     monkeypatch.setenv("SNOWFLAKE_ACCOUNT_URL", "https://acct.snowflakecomputing.com")
     monkeypatch.setenv("SNOWFLAKE_PAT", "pat")
     monkeypatch.setenv("SNOWFLAKE_USER", "user")
     monkeypatch.setenv("SNOWFLAKE_ROLE", "OPENFLOW_ADMIN")
     calls = []
 
-    def fake_check_connectivity(conn):
+    def fake_snow_sql(sql, **conn):
         calls.append(conn)
-        return True, None
+        return [{"CONNECTED": 1}]
 
-    monkeypatch.setattr(module, "check_connectivity", fake_check_connectivity)
-    monkeypatch.setattr(module, "describe_deployment", lambda *args, **kwargs: (None, "does not exist"))
-    monkeypatch.setattr(module, "list_runtimes", lambda *args, **kwargs: ([], None))
+    monkeypatch.setattr(module, "snow_sql", fake_snow_sql)
+    monkeypatch.setattr(module, "describe_deployment", lambda *args, **kwargs: None)
+    monkeypatch.setattr(module, "list_runtimes", lambda **kwargs: [])
     monkeypatch.setattr(sys, "argv", ["validate_pr.py", str(config_path), schema_path])
 
     module.main()

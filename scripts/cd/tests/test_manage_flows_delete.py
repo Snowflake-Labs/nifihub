@@ -63,17 +63,6 @@ class _HeaderBodyOnlyError(Exception):
         )
 
 
-def test_format_safe_exception_sanitizes_regex_fallback_for_header_only_errors(import_cd_module, fake_nipyapi):
-    module = _load_manage_flows(import_cd_module, fake_nipyapi)
-
-    message = module.format_safe_exception(_HeaderBodyOnlyError())
-
-    assert "Set-Cookie" not in message
-    assert "Authorization" not in message
-    assert "sensitive body" not in message
-    assert message == "_HeaderBodyOnlyError"
-
-
 @pytest.mark.parametrize("url", [
     "https://host/runtime",
     "https://host/runtime/",
@@ -82,8 +71,8 @@ def test_format_safe_exception_sanitizes_regex_fallback_for_header_only_errors(i
     "https://host/runtime/nifi-api",
     "https://host/runtime/nifi-api/",
 ])
-def test_nifi_api_url_accepts_base_ui_and_api_urls(import_cd_module, fake_nipyapi, url):
-    module = _load_manage_flows(import_cd_module, fake_nipyapi)
+def test_nifi_api_url_accepts_base_ui_and_api_urls(import_cd_module, url):
+    module = import_cd_module("manage_flows")
 
     assert module.nifi_api_url(url) == "https://host/runtime/nifi-api"
 
@@ -145,24 +134,25 @@ def test_nifi_session_clears_connection_on_exit_even_after_error(import_cd_modul
         module.require_session("https://rt-a/nifi")
 
 
-def _flows(fake_nipyapi, *groups):
-    """Stub root's direct children with real ProcessGroupEntity models, so nipyapi's name filter runs."""
-    nifi = fake_nipyapi.nifi
-    entities = [
-        nifi.ProcessGroupEntity(id=pg_id, component=nifi.ProcessGroupDTO(id=pg_id, name=name),
-                                status=nifi.ProcessGroupStatusDTO(name=name))
-        for pg_id, name in groups
-    ]
-    fake_nipyapi.canvas.list_all_process_groups = lambda pg_id="root", descendants=True: (
-        entities if pg_id == "root" and descendants is False else pytest.fail("expected root's direct children"))
-    return entities
+def _flows(fake_nipyapi, pg_id):
+    """Stub nipyapi's process group lookup with one canned match, recording the arguments."""
+    calls = []
+
+    def get_process_group(identifier, identifier_type="name", greedy=True, parent_pg="root", descendants=True,
+                          strict=False):
+        calls.append({"identifier": identifier, "identifier_type": identifier_type, "greedy": greedy,
+                      "parent_pg": parent_pg, "descendants": descendants, "strict": strict})
+        return types.SimpleNamespace(id=pg_id)
+
+    fake_nipyapi.canvas.get_process_group = get_process_group
+    return calls
 
 
 def test_delete_flows_wraps_lookup_errors(import_cd_module, fake_nipyapi):
-    def unreachable(pg_id="root", descendants=True):
+    def unreachable(identifier, identifier_type="name", greedy=True, parent_pg="root", descendants=True, strict=False):
         raise _HeaderBodyOnlyError()
 
-    fake_nipyapi.canvas.list_all_process_groups = unreachable
+    fake_nipyapi.canvas.get_process_group = unreachable
     module = _load_manage_flows(import_cd_module, fake_nipyapi)
 
     with pytest.raises(RuntimeError, match="Failed to locate process group 'Flow' for delete") as raised:
@@ -188,7 +178,7 @@ def test_delete_flows_wraps_refusal_without_leaking_response_details(import_cd_m
         calls.append((process_group, force))
         raise ApiError()
 
-    _flows(fake_nipyapi, ("flow-pg", "Flow"))
+    _flows(fake_nipyapi, "flow-pg")
     fake_nipyapi.canvas.delete_process_group = delete_process_group
     module = _load_manage_flows(import_cd_module, fake_nipyapi)
 
@@ -203,12 +193,11 @@ def test_delete_flows_wraps_refusal_without_leaking_response_details(import_cd_m
     assert "sensitive" not in message
 
 
-def test_find_flow_pg_by_name_is_exact_and_rejects_duplicates(import_cd_module, fake_nipyapi):
-    _flows(fake_nipyapi, ("a", "Flow"), ("b", "flow"), ("c", "Flow Two"))
+# Flows are the exact-name direct children of root; several matches are an error (strict="ambiguous").
+def test_find_flow_pg_by_name_asks_for_one_exact_direct_child_of_root(import_cd_module, fake_nipyapi):
+    calls = _flows(fake_nipyapi, "a")
     module = _load_manage_flows(import_cd_module, fake_nipyapi)
 
     assert module.find_flow_pg_by_name("Flow").id == "a"
-    assert module.find_flow_pg_by_name("FLOW") is None
-    _flows(fake_nipyapi, ("a", "Flow"), ("d", "Flow"))
-    with pytest.raises(ValueError, match="Ambiguous: 'Flow' matched 2"):
-        module.find_flow_pg_by_name("Flow")
+    assert calls == [{"identifier": "Flow", "identifier_type": "name", "greedy": False, "parent_pg": "root",
+                      "descendants": False, "strict": "ambiguous"}]

@@ -124,11 +124,11 @@ def _orchestrate(import_cd_module, fake_nipyapi, describe_deployment, describe_r
     return import_cd_module("orchestrate", {
         "manage_deployment": types.SimpleNamespace(
             create_deployment=lambda *a, **k: pytest.fail("must not create on an unreadable account"),
-            alter_deployment=none, delete_deployment=none, describe_deployment=describe_deployment,
-            snow_sql=none),
+            alter_deployment=none, delete_deployment=none, describe_deployment=describe_deployment),
         "manage_runtime": types.SimpleNamespace(
             create_runtime=lambda *a, **k: pytest.fail("must not create on an unreadable account"),
             alter_runtime=none, delete_runtime=none, describe_runtime=describe_runtime,
+            get_runtime_url=lambda *a, **k: "",
             suspend_runtime=none, resume_runtime=none),
         "manage_eai": types.SimpleNamespace(**{n: none for n in (
             "create_runtime_eai", "delete_runtime_eai", "eai_name_for_runtime", "namespaced_nr_name",
@@ -173,12 +173,92 @@ def test_unreachable_account_during_runtime_check_is_an_error_not_a_create(impor
 def test_plan_read_fails_when_listing_fails(import_cd_module, monkeypatch, tmp_path):
     module = import_cd_module("describe_live_state")
 
-    def unreachable(sql, **conn):
+    def unreachable(**conn):
         raise RuntimeError(f"snow sql failed: {NO_CONNECTION}")
 
-    monkeypatch.setattr(module, "snow_sql", unreachable)
+    monkeypatch.setattr(module, "list_deployments", unreachable)
     config = tmp_path / "config.yaml"
     config.write_text("account:\n  name: x\ndeployments:\n  - name: D\n    runtimes: []\n", encoding="utf-8")
 
     with pytest.raises(RuntimeError, match="250001"):
         module.build_live_state(str(config), conn=CONN)
+
+
+def test_sql_string_escapes_quotes_and_backslashes(import_cd_module):
+    module = import_cd_module("snowflake_sql")
+
+    assert module.sql_string("it's") == "'it''s'"
+    assert module.sql_string("a\\") == "'a\\\\'"
+
+
+# G5: values in deployment, connector and network-rule SQL reach snow sql as escaped literals.
+@pytest.mark.parametrize(
+    ("module_name", "call", "expected"),
+    [
+        ("manage_deployment", lambda m: m.create_deployment("D", "SNOWFLAKE", display_name="it's", **CONN),
+         "CREATE OPENFLOW DEPLOYMENT D DEPLOYMENT_TYPE = SNOWFLAKE DISPLAY_NAME = 'it''s'"),
+        ("manage_deployment", lambda m: m.alter_deployment("D", {"comment": {"new": "it's"}}, **CONN),
+         "ALTER OPENFLOW DEPLOYMENT D SET COMMENT = 'it''s'"),
+        ("manage_connectors", lambda m: m.create_connector("C", "RT", "DB", "S", "DEF", comment="it's", **CONN),
+         "CREATE OPENFLOW CONNECTOR DB.S.C IN RUNTIME DB.S.RT FROM DEFINITION DEF COMMENT = 'it''s'"),
+        ("manage_eai", lambda m: m.create_network_rule("NR", "HOST_PORT", "EGRESS", ["a'b:443"], "DB", "S", **CONN),
+         "CREATE OR REPLACE NETWORK RULE DB.S.NR TYPE = HOST_PORT MODE = EGRESS VALUE_LIST = ('a''b:443')"),
+        ("manage_eai", lambda m: m.alter_network_rule("NR", ["a'b:443"], "DB", "S", **CONN),
+         "ALTER NETWORK RULE IF EXISTS DB.S.NR SET VALUE_LIST = ('a''b:443')"),
+    ],
+)
+def test_emitted_sql_quotes_string_values(import_cd_module, monkeypatch, module_name, call, expected):
+    sent = []
+
+    def run(cmd, **kwargs):
+        sql = cmd[cmd.index("-q") + 1]
+        sent.append(sql)
+        return _done(0, stdout=json.dumps([{"status": "ACTIVE"}] if sql.startswith("DESCRIBE") else []))
+
+    monkeypatch.setattr(subprocess, "run", run)
+    call(import_cd_module(module_name))
+
+    assert sent[0] == expected
+
+
+# run_create: an existing object is not polled, a timed-out CREATE is, and other failures raise.
+def test_run_create_distinguishes_exists_timeout_and_failure(snowflake):
+    module, outcome = snowflake
+
+    outcome["next"] = _done(1, stderr="Error: Object 'X' already exists.")
+    assert module.run_create("CREATE X", "runtime", "X", "note", **CONN) is False
+    outcome["next"] = subprocess.TimeoutExpired("snow", 900)
+    assert module.run_create("CREATE X", "runtime", "X", "note", **CONN) is True
+    outcome["next"] = _done(0)
+    assert module.run_create("CREATE X", "runtime", "X", "note", **CONN) is True
+    outcome["next"] = _done(1, stderr=NO_CONNECTION)
+    with pytest.raises(RuntimeError, match="250001"):
+        module.run_create("CREATE X", "runtime", "X", "note", **CONN)
+
+
+# wait_status: describe errors are retried, a FAILED target status raises, and the timeout raises.
+def test_wait_status_retries_describe_errors_and_raises_on_failed_or_timeout(import_cd_module, monkeypatch):
+    module = import_cd_module("snowflake_sql")
+    monkeypatch.setattr(module.time, "sleep", lambda _s: None)
+    answers = iter([RuntimeError("flaky"), {"STATUS": "CREATING"}, {"STATUS": "ACTIVE"}])
+
+    def describe_fn():
+        answer = next(answers)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    assert module.wait_status("runtime", "RT", describe_fn, ["ACTIVE", "CREATE_FAILED"]) == "ACTIVE"
+    with pytest.raises(RuntimeError, match="^Runtime RT entered failed state: CREATE_FAILED$"):
+        module.wait_status("runtime", "RT", lambda: {"status": "CREATE_FAILED"}, ["ACTIVE", "CREATE_FAILED"])
+    with pytest.raises(TimeoutError, match=r"^Runtime RT did not reach \['ACTIVE'\] within 0s$"):
+        module.wait_status("runtime", "RT", lambda: {"status": "CREATING"}, ["ACTIVE"], timeout=0)
+
+
+# describe(required=True): a missing object raises SnowflakeNotFound instead of reading as None.
+def test_describe_required_raises_when_missing(snowflake):
+    module, outcome = snowflake
+
+    outcome["next"] = _done(1, stderr=NOT_FOUND)
+    with pytest.raises(module.SnowflakeNotFound):
+        module.describe("DESCRIBE OPENFLOW DEPLOYMENT X", required=True, **CONN)

@@ -131,15 +131,36 @@ class FakeNiFi:
 def _module(import_cd_module, flow_pgs=None, root_services=None):
     pgs = {pg.component.name: pg for pg in (flow_pgs or [FLOW_PG])}
     manage_flows = types.SimpleNamespace(
-        configure_nifi=lambda *args, **kwargs: None,
         find_flow_pg_by_name=lambda name: pgs.get(name),
     )
     root = root_services if root_services is not None else [_service("CSV Reader", "root-cs-1", "root")]
-    manage_controller_services = types.SimpleNamespace(list_root_pg_controller_services=lambda: root)
-    return import_cd_module(
-        "manage_service_bindings",
-        {"manage_flows": manage_flows, "manage_controller_services": manage_controller_services},
-    )
+    module = import_cd_module("manage_service_bindings", {"manage_flows": manage_flows})
+    canvas = module.nipyapi.canvas
+    try:
+        in_flows = canvas.list_all_controllers
+    except AttributeError:
+        in_flows = None
+
+    def list_all_controllers(pg_id="root", descendants=True, include_reporting_tasks=False, include_ancestors=True):
+        # Root's own services, as the module asks for them; any other scope is the flow's
+        if pg_id == "root" and not descendants and not include_ancestors:
+            return copy.deepcopy(root)
+        return in_flows(pg_id, descendants=descendants, include_reporting_tasks=include_reporting_tasks,
+                        include_ancestors=include_ancestors)
+
+    canvas.list_all_controllers = list_all_controllers
+
+    by_id = getattr(canvas, "get_controller", None)
+
+    def get_controller(identifier, identifier_type="name", **kwargs):
+        # Name lookups are the root-service ones; id lookups are the flow's
+        if identifier_type == "id":
+            return by_id(identifier, identifier_type)
+        matches = [copy.deepcopy(s) for s in root if s.component.name == identifier]
+        return None if not matches else matches[0] if len(matches) == 1 else matches
+
+    canvas.get_controller = get_controller
+    return module
 
 
 def _reconcile(module, target, properties, start=True, root_services=ROOT_SERVICES):
@@ -174,10 +195,10 @@ def test_running_processor_is_stopped_before_write_and_started_after_failure(fak
     with pytest.raises(RuntimeError, match="does not identify a controller service.*original values and run state were restored"):
         _reconcile(module, "Lookup", {"csv": "CSV Reader"})
     assert nifi.entities["proc-1"].component.state == "RUNNING"
-    assert ("schedule", "proc-1", True) in nifi.calls or ("schedule", "proc-1", "RUNNING") in nifi.calls
+    assert ("schedule", "proc-1", "RUNNING") in nifi.calls
 
 
-def test_enabled_service_target_is_disabled_before_write_and_reenabled_on_rollback(fake_nipyapi, import_cd_module):
+def test_enabled_service_target_is_disabled_before_write(fake_nipyapi, import_cd_module):
     lookup = _service("Lookup", "cs-1", properties={"Record Reader": "root-cs-old"},
                       descriptors={"Record Reader": _descriptor()}, state="ENABLED")
     nifi = FakeNiFi(fake_nipyapi, services=[lookup])
@@ -258,9 +279,10 @@ def test_discover_targets_asks_for_descendant_services_only(fake_nipyapi, import
     assert ("list_controllers", True, False) in nifi.calls
 
 
-def test_flow_must_exist_by_exact_name(fake_nipyapi, import_cd_module):
+# A declared flow that find_flow_pg_by_name does not find fails the bindings, naming the flow.
+def test_missing_flow_fails_bindings(fake_nipyapi, import_cd_module):
     FakeNiFi(fake_nipyapi)
-    module = _module(import_cd_module, flow_pgs=[_group("example flow", "flow-pg", "root")])
+    module = _module(import_cd_module, flow_pgs=[_group("Other Flow", "flow-pg", "root")])
 
     with pytest.raises(RuntimeError, match="Flow process group 'Example Flow' was not found"):
         _reconcile(module, "Lookup", {"csv": "CSV Reader"})
@@ -290,10 +312,7 @@ def test_validation_failure_restores_original_values(fake_nipyapi, import_cd_mod
 
 def test_validation_timeout_fails_and_restores(fake_nipyapi, import_cd_module):
     nifi = FakeNiFi(fake_nipyapi, processors=[_processor("Lookup", "proc-1")])
-    calls = {"n": 0}
-
     def wait_for_validation(get_entity, nipyapi_max_wait=None):
-        calls["n"] += 1
         raise ValueError("timed out")
 
     fake_nipyapi.utils.wait_for_validation = wait_for_validation
@@ -382,16 +401,46 @@ def test_binding_requires_explicit_start(fake_nipyapi, import_cd_module):
         )
 
 
+def _root_lookup(module, answer):
+    lookups = []
+
+    def get_controller(identifier, identifier_type="name", **kwargs):
+        lookups.append((identifier, identifier_type, kwargs))
+        return answer
+
+    module.nipyapi.canvas.get_controller = get_controller
+    return lookups
+
+
+# Root services are looked up by exact name on root only (no descendants, ancestors or reporting tasks);
+# none or several matches is an error.
 @pytest.mark.parametrize(
-    ("live", "error"),
-    [([], "'CSV Reader' was not found on the runtime"),
+    ("answer", "error"),
+    [(None, "'CSV Reader' was not found on the runtime"),
      ([_service("CSV Reader", "a", "root"), _service("CSV Reader", "b", "root")], "'CSV Reader' is ambiguous")],
 )
-def test_root_service_must_exist_once(fake_nipyapi, import_cd_module, live, error):
-    module = _module(import_cd_module, root_services=live)
+def test_root_service_must_exist_once_on_root(fake_nipyapi, import_cd_module, answer, error):
+    module = _module(import_cd_module)
+    lookups = _root_lookup(module, answer)
 
     with pytest.raises(RuntimeError, match=error):
         module.build_root_pg_service_maps(ROOT_SERVICES)
+
+    assert lookups == [("CSV Reader", "name", {
+        "greedy": False, "parent_pg": "root", "descendants": False,
+        "include_ancestors": False, "include_reporting_tasks": False,
+    })]
+
+
+# G4: a root service declared twice is refused before any lookup.
+def test_duplicate_root_service_declarations_are_refused(fake_nipyapi, import_cd_module):
+    module = _module(import_cd_module)
+    lookups = _root_lookup(module, None)
+
+    with pytest.raises(RuntimeError, match="^Duplicate root_pg_controller_services declarations are not supported: CSV Reader$"):
+        module.build_root_pg_service_maps(ROOT_SERVICES + ROOT_SERVICES)
+
+    assert lookups == []
 
 
 def test_describe_hides_unmanaged_service_ids(fake_nipyapi, import_cd_module):

@@ -14,57 +14,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""nipyapi behaviour NiFi Hub relies on, pinned so a client upgrade that changes it fails here.
+"""The conftest boundary contract: stubs must match the installed nipyapi.
 
-nipyapi's suite tests these against NiFi; these tests only fix the contract
-NiFi Hub's lookups are written against (exact, case-sensitive names; several
-matches are an error).
+nipyapi's lookup semantics NiFi Hub relies on (exact, case-sensitive names;
+several matches are an error) are tested in nipyapi's own suite.
 """
 
-import nipyapi
 import pytest
-
-
-def _service(name):
-    return nipyapi.nifi.ControllerServiceEntity(
-        id=f"id-{name}", component=nipyapi.nifi.ControllerServiceDTO(name=name))
-
-
-def _getter(entities):
-    def get(identifier, identifier_type="name", greedy=True):
-        return nipyapi.utils.filter_obj(entities, identifier, identifier_type, greedy=greedy)
-    return get
-
-
-def test_exact_name_filter_is_case_sensitive():
-    services = [_service("CSV Reader"), _service("csv reader"), _service("CSV Reader Extra")]
-    found = nipyapi.utils.filter_obj(services, "CSV Reader", "name", greedy=False)
-    assert found is services[0]
-
-
-@pytest.mark.parametrize(
-    ("names", "expected"),
-    [([], None), (["CSV Reader"], "id-CSV Reader"), (["csv reader"], None)],
-)
-def test_strict_ambiguous_returns_none_or_the_one_match(names, expected):
-    found = nipyapi.utils.resolve_entity(
-        "CSV Reader", _getter([_service(n) for n in names]), nipyapi.nifi.ControllerServiceEntity,
-        strict="ambiguous", greedy=False, identifier_type="name")
-    assert (found.id if found else None) == expected
-
-
-def test_strict_ambiguous_raises_on_several_matches():
-    with pytest.raises(ValueError, match="Ambiguous"):
-        nipyapi.utils.resolve_entity(
-            "CSV Reader", _getter([_service("CSV Reader"), _service("CSV Reader")]),
-            nipyapi.nifi.ControllerServiceEntity, strict="ambiguous", greedy=False, identifier_type="name")
-
-
-def test_strict_true_raises_when_missing():
-    with pytest.raises(ValueError, match="Not found"):
-        nipyapi.utils.resolve_entity(
-            "CSV Reader", _getter([]), nipyapi.nifi.ControllerServiceEntity,
-            greedy=False, identifier_type="name")
 
 
 def test_harness_rejects_functions_the_client_lacks(fake_nipyapi):

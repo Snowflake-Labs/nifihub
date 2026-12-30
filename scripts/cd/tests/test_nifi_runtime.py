@@ -54,8 +54,7 @@ def _load(import_cd_module, calls, session_error=None, missing_pg=None):
             fetch_auto_provisioned_provider=fetch_auto_provisioned_provider,
             reconcile_parameter_providers=reconcile_parameter_providers),
         "manage_parameters": types.SimpleNamespace(
-            reconcile_flow_parameter_state=lambda pg_id, name, **kw: calls.append(("parameters", name, kw["inherit"])),
-            resolve_value=lambda value: f"resolved:{value}"),
+            reconcile_flow_parameter_state=lambda pg_id, name, **kw: calls.append(("parameters", name, kw["inherit"]))),
         "manage_root_parameter_context": types.SimpleNamespace(
             reconcile_root_parameter_context=lambda spec, provider_context_names=None: calls.append(
                 ("root_context", provider_context_names))),
@@ -65,7 +64,9 @@ def _load(import_cd_module, calls, session_error=None, missing_pg=None):
             find_registry_client=lambda name: types.SimpleNamespace(id=f"rc-{name}") if name != "Gone" else None,
             setup=lambda name, properties, type_override=None: calls.append(("registry", name, properties))),
     }
-    return import_cd_module("nifi_runtime", stubs)
+    module = import_cd_module("nifi_runtime", stubs)
+    module.resolve_value = lambda value: f"resolved:{value}"
+    return module
 
 
 RUNTIME = {

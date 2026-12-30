@@ -14,28 +14,26 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from diff_live import (
-    diff_nifi_controller_services,
-    diff_nifi_registries,
-    diff_nifi_parameter_providers,
-)
+from diff_live import diff_nifi_state
 
 
 def test_openflow_provisioned_objects_are_never_planned_for_removal():
-    cs = diff_nifi_controller_services(
-        [{"name": "Openflow - Snowflake Connection Service", "type": "x"}], [])
-    pp = diff_nifi_parameter_providers(
-        [{"name": "Openflow - Snowflake Parameter Provider", "type": "x"}], [])
-    reg = diff_nifi_registries([{"name": "ConnectorFlowRegistryClient", "type": "x"}], [])
+    diff = diff_nifi_state({
+        "controller_services": [{"name": "Openflow - Snowflake Connection Service", "type": "x"}],
+        "parameter_providers": [{"name": "Openflow - Snowflake Parameter Provider", "type": "x"}],
+        "flow_registries": [{"name": "ConnectorFlowRegistryClient", "type": "x"}],
+    }, {})
 
-    assert cs["deleted"] == [] and pp["deleted"] == [] and reg["deleted"] == []
+    assert diff["controller_services"]["deleted"] == []
+    assert diff["parameter_providers"]["deleted"] == []
+    assert diff["flow_registries"]["deleted"] == []
 
 
 def test_nifi_names_match_exactly():
-    changes = diff_nifi_controller_services(
-        [{"name": "csv reader", "type": "org.example.Reader", "properties": {}}],
-        [{"name": "CSV Reader", "type": "org.example.Reader", "properties": {}}],
-    )
+    changes = diff_nifi_state(
+        {"controller_services": [{"name": "csv reader", "type": "org.example.Reader", "properties": {}}]},
+        {"controller_services": [{"name": "CSV Reader", "type": "org.example.Reader", "properties": {}}]},
+    )["controller_services"]
 
     assert [c["name"] for c in changes["created"]] == ["CSV Reader"]
     assert [d["name"] for d in changes["deleted"]] == ["csv reader"]

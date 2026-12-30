@@ -109,10 +109,10 @@ def test_validate_root_parameter_context_rejects_duplicate_names_parameters_and_
         ],
     }
     module = import_cd_module("validate_pr")
-    errors = module.validate_root_parameter_context(config)
-    assert any("duplicate root_parameter_context asset names" in error for error in errors)
+    errors = module.validate_runtimes(config)
+    assert any("Duplicate asset names" in error for error in errors)
     assert any("same parameter" in error for error in errors)
-    assert any("also asset targets" in error for error in errors)
+    assert any("cannot also be asset targets" in error for error in errors)
 
 
 def test_validate_root_parameter_context_rejects_secret_refs_in_direct_parameters(import_cd_module):
@@ -122,7 +122,7 @@ def test_validate_root_parameter_context_rejects_secret_refs_in_direct_parameter
     }
     module = import_cd_module("validate_pr")
 
-    errors = module.validate_root_parameter_context(config)
+    errors = module.validate_runtimes(config)
 
     assert any(
         "root_parameter_context.parameters are stored as non-sensitive NiFi parameters; use a provided parameter context for secrets"
@@ -174,7 +174,7 @@ def test_service_bindings_reject_non_string_values():
         "properties": {"Record Reader": ["bad"]},
     }]
     errors = _validate(config)
-    assert any("is not valid under any of the given schemas" in message or "is not of type 'string', 'null'" in message for message in errors)
+    assert errors == ["['bad'] is not valid under any of the given schemas"]
 
 
 def test_service_bindings_reject_empty_string_service_name():
@@ -186,7 +186,7 @@ def test_service_bindings_reject_empty_string_service_name():
         "properties": {"Record Reader": ""},
     }]
     errors = _validate(config)
-    assert any("should be non-empty" in message or "is not valid under any of the given schemas" in message for message in errors)
+    assert errors == ["'' is not valid under any of the given schemas"]
 
 
 def test_controller_service_bundle_must_be_complete():
@@ -201,11 +201,35 @@ def test_controller_service_bundle_must_be_complete():
     assert any("'version' is a required property" in message for message in errors)
 
 
+# G3: validate_pr refuses a runtime declaring the same root_pg_controller_services name twice.
+def test_validate_rejects_duplicate_root_pg_controller_service_names(import_cd_module):
+    config = _base_config()
+    service = {"name": "Shared Reader", "type": "org.apache.nifi.json.JsonTreeReader"}
+    config["deployments"][0]["runtimes"][0]["root_pg_controller_services"] = [service, dict(service)]
+
+    errors = import_cd_module("validate_pr").validate_runtimes(config)
+
+    assert errors == ["Runtime 'MY_RUNTIME' root_pg_controller_services: Duplicate names declared: Shared Reader"]
+
+
+# validate_pr reports the schema error, and skips the runtime checks, for structurally invalid input.
+def test_validate_schema_reports_schema_error_for_malformed_root_pg_controller_services(import_cd_module, tmp_path):
+    config = _base_config()
+    config["deployments"][0]["runtimes"][0]["root_pg_controller_services"] = ["x"]
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(json.dumps(config))
+
+    _, errors = import_cd_module("validate_pr").validate_schema(str(config_path), SCHEMA_PATH)
+
+    assert errors == ["'x' is not of type 'object'"]
+
+
+# A missing ${{ secrets }} reference fails before any controller service is looked up or written.
 def test_controller_service_missing_secret_fails_before_nifi_calls(fake_nipyapi, import_cd_module, monkeypatch):
     monkeypatch.setenv("GH_SECRETS_JSON", "{}")
-    module = import_cd_module("manage_controller_services", {
-        "manage_flows": types.SimpleNamespace(configure_nifi=lambda *args, **kwargs: pytest.fail("NiFi must not be configured")),
-    })
+    for name in ("get_root_pg_id", "get_process_group", "ensure_controller", "ensure_management_controller"):
+        setattr(fake_nipyapi.canvas, name, lambda *a, _n=name, **k: pytest.fail(f"{_n} must not be called"))
+    module = import_cd_module("manage_controller_services")
 
     with pytest.raises(RuntimeError, match="Secret 'MISSING' not found"):
         module.reconcile_controller_services(
@@ -226,9 +250,7 @@ def test_root_pg_controller_service_resolves_secret_before_ensure(fake_nipyapi, 
     fake_nipyapi.canvas.get_root_pg_id = lambda: "root"
     fake_nipyapi.canvas.get_process_group = lambda *args, **kwargs: types.SimpleNamespace(id="root")
     monkeypatch.setenv("GH_SECRETS_JSON", '{"DATABASE_PASSWORD":"resolved-password"}')
-    module = import_cd_module("manage_controller_services", {
-        "manage_flows": types.SimpleNamespace(configure_nifi=lambda *args, **kwargs: None),
-    })
+    module = import_cd_module("manage_controller_services")
 
     module.reconcile_controller_services(
         [{"name": "SQL Pool", "type": "org.apache.nifi.dbcp.DBCPConnectionPool", "properties": {"Password": "${{ secrets.DATABASE_PASSWORD }}"}}],
@@ -249,9 +271,7 @@ def test_controller_service_resolves_variable_before_ensure(fake_nipyapi, import
 
     fake_nipyapi.canvas.ensure_management_controller = ensure_management_controller
     monkeypatch.setenv("GH_VARS_JSON", '{"SERVICE_ENDPOINT":"https://service.example.invalid"}')
-    module = import_cd_module("manage_controller_services", {
-        "manage_flows": types.SimpleNamespace(configure_nifi=lambda *args, **kwargs: None),
-    })
+    module = import_cd_module("manage_controller_services")
 
     module.reconcile_controller_services(
         [{"name": "Lookup", "type": "org.example.Lookup", "properties": {"Endpoint": "${{ vars.SERVICE_ENDPOINT }}"}}],

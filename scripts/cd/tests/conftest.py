@@ -42,7 +42,7 @@ if SCRIPTS_CD_DIR not in sys.path:
     sys.path.insert(0, SCRIPTS_CD_DIR)
 
 # Pure helpers NiFi Hub relies on, used for real rather than stubbed.
-_REAL_UTILS = ("resolve_entity", "filter_obj")
+_REAL_UTILS = ("resolve_entity", "filter_obj", "_apply_strict_mode", "is_uuid")
 
 
 def _checked(name, real_function, stub):

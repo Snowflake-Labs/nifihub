@@ -23,6 +23,8 @@ import types
 
 import pytest
 
+from manage_flows import nifi_api_url
+
 
 def _stubs(calls, fake_nipyapi, apply_error_for=None):
     def connected():
@@ -40,7 +42,7 @@ def _stubs(calls, fake_nipyapi, apply_error_for=None):
     return {
         "manage_deployment": types.SimpleNamespace(
             create_deployment=none, alter_deployment=none, delete_deployment=none,
-            describe_deployment=lambda *a, **k: {"name": "D"}, snow_sql=lambda *a, **k: []),
+            describe_deployment=lambda *a, **k: {"name": "D"}),
         "manage_eai": types.SimpleNamespace(
             create_runtime_eai=none, delete_runtime_eai=none, eai_name_for_runtime=lambda name: f"EAI_{name}",
             namespaced_nr_name=lambda rt, nr: f"{rt}_{nr}", create_network_rule=none, alter_network_rule=none,
@@ -48,6 +50,7 @@ def _stubs(calls, fake_nipyapi, apply_error_for=None):
         "manage_runtime": types.SimpleNamespace(
             create_runtime=none, alter_runtime=none, delete_runtime=none,
             describe_runtime=lambda *a, **k: {"name": "R"},
+            get_runtime_url=lambda *a, url=None, **k: nifi_api_url(url) if url else "",
             suspend_runtime=lambda name, *a, **k: calls.append(("suspend", name)),
             resume_runtime=lambda name, *a, **k: calls.append(("resume", name))),
         "nifi_runtime": types.SimpleNamespace(apply_nifi=apply_nifi, remove_runtime_nifi=remove_runtime_nifi),
@@ -196,7 +199,7 @@ def test_runtime_delete_removes_nifi_objects_in_session_and_sanitizes_failures(o
 def test_modified_deployment_runtime_delete_uses_the_runtime_session(orchestrate):
     load, calls, nipyapi = orchestrate
     module = load()
-    module.runtime_exists = lambda *args, **kwargs: True
+    module.describe_runtime = lambda *args, **kwargs: {"name": "A"}
 
     module.apply_deployment_modifications([{
         "name": "D", "runtime_changes": {"created": [], "modified": [], "deleted": [_rt("A")]},
