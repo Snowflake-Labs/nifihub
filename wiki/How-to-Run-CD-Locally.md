@@ -29,13 +29,13 @@ export SNOWFLAKE_USER="myuser"
 export SNOWFLAKE_PAT="pat-token"
 export SNOWFLAKE_ROLE="OPENFLOW_ADMIN"
 export NIFI_RUNTIME_PAT="nifi-pat-token"
-export NIFIHUB_REGISTRY_PAT="ghp_..."
+export GH_SECRETS_JSON='{"NIFIHUB_REGISTRY_PAT":"ghp_..."}'
 
 # Preview what would change (no apply)
-python scripts/run-cd.py environments/demo/config.yaml --dry-run
+python scripts/run-cd.py environments/example/config.yaml --dry-run
 
 # Apply changes
-python scripts/run-cd.py environments/demo/config.yaml
+python scripts/run-cd.py environments/example/config.yaml
 ```
 
 The script runs the same 4-step pipeline used by GitHub Actions:
@@ -55,8 +55,7 @@ With `--dry-run`, the pipeline stops after step 3 and prints the change plan JSO
 | `SNOWFLAKE_PAT` | Yes | Snowflake Programmatic Access Token |
 | `SNOWFLAKE_ROLE` | Yes | Role for SQL operations (e.g. `OPENFLOW_ADMIN`) |
 | `NIFI_RUNTIME_PAT` | Yes* | NiFi Bearer token (*not required when `nifi_auth` is set in config.yaml) |
-| `NIFIHUB_REGISTRY_PAT` | Yes | GitHub PAT for Flow Registry Clients (repo read access) |
-| `GH_SECRETS_JSON` | No | JSON object of secrets for `${{ secrets.NAME }}` resolution (default `{}`) |
+| `GH_SECRETS_JSON` | No | JSON object of secrets for `${{ secrets.NAME }}` resolution (default `{}`). Supply `NIFIHUB_REGISTRY_PAT` (GitHub PAT with repo read access) here when the config references `${{ secrets.NIFIHUB_REGISTRY_PAT }}` for a Flow Registry Client |
 | `GH_VARS_JSON` | No | JSON object of variables for `${{ vars.NAME }}` resolution (default `{}`) |
 
 > **Note:** `SNOWFLAKE_*` variables are required only when at least one configured runtime is managed through Snowflake (SOM or mixed configs). URL-managed-only configs skip Snowflake discovery entirely.
@@ -71,19 +70,19 @@ If you want to run the CD pipeline on GitHub's infrastructure without pushing a 
 
 1. Go to your repository → **Actions** → **Environment CD**
 2. Click **Run workflow**
-3. Enter the environment name (e.g. `demo`) and click **Run workflow**
+3. Enter the environment name (e.g. `example`) and click **Run workflow**
 
 ### From the GitHub CLI
 
 ```bash
 # Deploy a specific environment
-gh workflow run environment-cd.yml --field environment_name=demo
+gh workflow run environment-cd.yml --field environment_name=example
 
 # List recent CD runs to check status
 gh run list --workflow=environment-cd.yml
 ```
 
-This is equivalent to merging a change to `environments/demo/config.yaml` — the pipeline runs describe → diff → apply. Useful for:
+This is equivalent to merging a change to `environments/example/config.yaml` — the pipeline runs describe → diff → apply. Useful for:
 - Force-reconciling after a manual change on the Snowflake side
 - Triggering after a script fix (that doesn't affect any config YAML)
 - Testing the pipeline without a dummy commit
@@ -293,11 +292,11 @@ Verify NiFi is running: `docker logs local-nifi | tail -20`. Check that the port
 **Authentication failed (401)**
 Check that `NIFI_USERNAME`/`NIFI_PASSWORD` match the credentials in `SINGLE_USER_CREDENTIALS_USERNAME`/`SINGLE_USER_CREDENTIALS_PASSWORD` used when starting the container.
 
-**`SNOWFLAKE_ACCOUNT_URL not set` or Snowflake connection errors**
-This only applies when the config includes at least one SOM-managed runtime. URL-managed-only configs do not require any `SNOWFLAKE_*` variables.
+**`KeyError: 'SNOWFLAKE_ACCOUNT_URL'` (or another `SNOWFLAKE_*` name) or Snowflake connection errors**
+A missing `SNOWFLAKE_*` variable raises a `KeyError` naming it. This only applies when the config includes at least one SOM-managed runtime. URL-managed-only configs do not require any `SNOWFLAKE_*` variables.
 
-**`NIFI_RUNTIME_PAT` not set warning**
-This is expected when using `nifi_auth` in `config.yaml`. The `NIFI_RUNTIME_PAT` env var is not required when username/password auth is configured.
+**`NIFI_RUNTIME_PAT` not set**
+No warning is printed. With `nifi_auth` in `config.yaml`, the variable is not used. Without `nifi_auth`, NiFi is connected with no credentials, so NiFi API calls fail authentication (or the connection fails as `Failed to connect to NiFi for '<runtime>'`).
 
 **Flow registry client type not found**
 Ensure NiFi has the GitHub Flow Registry Client extension installed. This is included in standard NiFi distributions as of NiFi 2.x. Check NiFi's extension bundles if the registry type is unavailable.

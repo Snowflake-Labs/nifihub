@@ -225,7 +225,7 @@ The CD pipeline supports two modes depending on whether your Snowflake account h
 
 **SOM-enabled accounts** (default): The pipeline manages the full lifecycle of deployments and runtimes via Snowflake SQL (`CREATE/ALTER/DROP OPENFLOW DEPLOYMENT`, `CREATE/ALTER/SUSPEND/RESUME OPENFLOW RUNTIME`). It also manages network rules, EAIs, and connectors via SQL. This is the standard mode — you declare runtimes with `node_type`, `min_nodes`, `max_nodes`, etc. and the pipeline provisions them.
 
-**Non-SOM accounts** (URL-managed): If your account does not support SOM, runtimes must be pre-provisioned outside of this pipeline. To use the CD pipeline for NiFi-level resource management only (flow registries, flows, parameters, the root parameter context, controller services, and service bindings), add a `url` field to the runtime configuration pointing to the existing NiFi API endpoint:
+**Non-SOM accounts** (URL-managed): If your account does not support SOM, runtimes must be pre-provisioned outside of this pipeline. To use the CD pipeline for NiFi-level resource management only (flow registries, flows, parameters, the root parameter context, controller services, and service bindings), add a `url` field to the runtime configuration pointing to the existing runtime (its base URL, its `/nifi` UI URL, or its `/nifi-api` URL):
 
 ```yaml
 runtimes:
@@ -261,10 +261,10 @@ The CD pipeline scripts can be run directly from your machine without pushing to
 
 ```bash
 # Preview changes (no apply)
-python scripts/run-cd.py environments/demo/config.yaml --dry-run
+python scripts/run-cd.py environments/example/config.yaml --dry-run
 
 # Apply changes
-python scripts/run-cd.py environments/demo/config.yaml
+python scripts/run-cd.py environments/example/config.yaml
 ```
 
 This runs the same describe → diff → translate → orchestrate pipeline used by GitHub Actions, and works against any NiFi endpoint including local Apache NiFi instances.
