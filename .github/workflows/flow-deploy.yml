@@ -30,7 +30,6 @@ jobs:
     outputs:
       items: ${{ steps.detect.outputs.items }}
       has_flows: ${{ steps.detect.outputs.has_flows }}
-      ref: ${{ steps.pr-info.outputs.ref }}
       sha: ${{ steps.pr-info.outputs.sha }}
     steps:
       - name: Check Repository Permission
@@ -58,13 +57,12 @@ jobs:
               repo: context.repo.repo,
               pull_number: context.issue.number
             });
-            core.setOutput('ref', pr.head.ref);
             core.setOutput('sha', pr.head.sha);
 
-      - name: Checkout PR Branch
+      - name: Checkout PR Commit
         uses: actions/checkout@v7
         with:
-          ref: ${{ steps.pr-info.outputs.ref }}
+          ref: ${{ steps.pr-info.outputs.sha }}
 
       - name: Detect Flows and Test Configs
         uses: actions/github-script@v9
@@ -135,38 +133,39 @@ jobs:
     env:
       SNOWFLAKE_ACCOUNT_URL: ${{ vars.SNOWFLAKE_ACCOUNT_URL }}
       SNOWFLAKE_USER: ${{ vars.SNOWFLAKE_USER }}
-      SNOWFLAKE_PAT: ${{ secrets.SNOWFLAKE_PAT }}
       SNOWFLAKE_ROLE: ${{ vars.SNOWFLAKE_ROLE }}
-      NIFI_RUNTIME_PAT: ${{ secrets.NIFI_RUNTIME_PAT }}
-      NIFIHUB_REGISTRY_PAT: ${{ secrets.NIFIHUB_REGISTRY_PAT }}
-      GH_SECRETS_JSON: ${{ toJSON(secrets) }}
-      GH_VARS_JSON: ${{ toJSON(vars) }}
-      GITHUB_TOKEN: ${{ github.token }}
+      FLOW_PATH: ${{ matrix.item.flow_path }}
+      FLOW_BASE: ${{ matrix.item.flow_base }}
+      TEST_YAML: ${{ matrix.item.test_yaml }}
 
     steps:
       - name: Create Check Run
         uses: actions/github-script@v9
         id: check
+        env:
+          HEAD_SHA: ${{ needs.detect.outputs.sha }}
         with:
           script: |
             const { data: check } = await github.rest.checks.create({
               owner: context.repo.owner,
               repo: context.repo.repo,
               name: 'Flow Deploy Tests',
-              head_sha: '${{ needs.detect.outputs.sha }}',
+              head_sha: process.env.HEAD_SHA,
               status: 'in_progress',
               started_at: new Date().toISOString(),
               output: {
                 title: 'Flow Deploy Tests',
-                summary: `Deploying \`${{ matrix.item.flow_path }}\` to ephemeral runtime...`
+                summary: `Deploying \`${process.env.FLOW_PATH}\` to ephemeral runtime...`
               }
             });
             core.setOutput('id', check.id);
 
-      - name: Checkout PR Branch
+      # The commit the permitted commenter asked for, not the branch tip: a push
+      # after the comment does not run with this environment's secrets.
+      - name: Checkout PR Commit
         uses: actions/checkout@v7
         with:
-          ref: ${{ needs.detect.outputs.ref || github.event.issue.pull_request.head.ref }}
+          ref: ${{ needs.detect.outputs.sha }}
           fetch-depth: 0
 
       - name: Set up Python
@@ -184,10 +183,10 @@ jobs:
 
       - name: Generate Runtime Name
         id: name
+        env:
+          PR_NUM: ${{ github.event.issue.number }}
+          RUN_ID: ${{ github.run_id }}
         run: |
-          FLOW_BASE="${{ matrix.item.flow_base }}"
-          PR_NUM="${{ github.event.issue.number }}"
-          RUN_ID="${{ github.run_id }}"
           RUNTIME_NAME="CI_$(echo "$FLOW_BASE" | tr '[:lower:]-' '[:upper:]_')_${PR_NUM}_${RUN_ID}"
           RUNTIME_NAME="${RUNTIME_NAME:0:254}"
           echo "runtime_name=$RUNTIME_NAME" >> "$GITHUB_OUTPUT"
@@ -195,13 +194,19 @@ jobs:
 
       - name: Provision Ephemeral Runtime
         id: provision
+        env:
+          SNOWFLAKE_PAT: ${{ secrets.SNOWFLAKE_PAT }}
+          NIFI_RUNTIME_PAT: ${{ secrets.NIFI_RUNTIME_PAT }}
+          GH_SECRETS_JSON: ${{ toJSON(secrets) }}
+          GH_VARS_JSON: ${{ toJSON(vars) }}
+          RUNTIME_NAME: ${{ steps.name.outputs.runtime_name }}
         run: |
           URL_FILE=$(mktemp)
           ERROR_LOG=$(mktemp)
           echo "error_log=$ERROR_LOG" >> "$GITHUB_OUTPUT"
           python scripts/ci/provision_ci_runtime.py \
-            --config "${{ matrix.item.test_yaml }}" \
-            --runtime-name "${{ steps.name.outputs.runtime_name }}" \
+            --config "$TEST_YAML" \
+            --runtime-name "$RUNTIME_NAME" \
             --output-file "$URL_FILE" 2>&1 | tee "$ERROR_LOG"
           PROVISION_EXIT=${PIPESTATUS[0]}
           if [ $PROVISION_EXIT -ne 0 ]; then
@@ -213,14 +218,20 @@ jobs:
 
       - name: Deploy Flow
         id: deploy
+        env:
+          NIFI_RUNTIME_PAT: ${{ secrets.NIFI_RUNTIME_PAT }}
+          GH_SECRETS_JSON: ${{ toJSON(secrets) }}
+          GH_VARS_JSON: ${{ toJSON(vars) }}
+          GITHUB_TOKEN: ${{ github.token }}
+          RUNTIME_URL: ${{ steps.provision.outputs.runtime_url }}
         run: |
           PG_ID_FILE=$(mktemp)
           ERROR_LOG=$(mktemp)
           echo "error_log=$ERROR_LOG" >> "$GITHUB_OUTPUT"
           python scripts/ci/deploy_ci_flow.py \
-            --flow-path "${{ matrix.item.flow_path }}" \
-            --config "${{ matrix.item.test_yaml }}" \
-            --runtime-url "${{ steps.provision.outputs.runtime_url }}" \
+            --flow-path "$FLOW_PATH" \
+            --config "$TEST_YAML" \
+            --runtime-url "$RUNTIME_URL" \
             --pat "$NIFI_RUNTIME_PAT" \
             --output-file "$PG_ID_FILE" 2>&1 | tee "$ERROR_LOG"
           DEPLOY_EXIT=${PIPESTATUS[0]}
@@ -237,6 +248,7 @@ jobs:
           echo "Waiting 60 seconds for flow to process data..."
           sleep 60
 
+      # Flow tests are PR code: they get only the test runtime's URL and token.
       - name: Run Flow Tests
         if: always() && steps.deploy.outcome == 'success'
         id: tests
@@ -245,7 +257,6 @@ jobs:
           SNOWFLAKE_RUNTIME_URL: ${{ steps.provision.outputs.runtime_url }}
           SNOWFLAKE_RUNTIME_PAT: ${{ secrets.NIFI_RUNTIME_PAT }}
         run: |
-          FLOW_PATH="${{ matrix.item.flow_path }}"
           FLOW_DIR=$(dirname "$FLOW_PATH")
           FLOW_BASE=$(basename "$FLOW_PATH" .json)
           TEST_NAME=$(echo "$FLOW_BASE" | tr '-' '_')
@@ -268,23 +279,39 @@ jobs:
 
       - name: Teardown Runtime
         if: always() && steps.provision.outcome == 'success' && !contains(github.event.comment.body, 'do not clean')
+        env:
+          SNOWFLAKE_PAT: ${{ secrets.SNOWFLAKE_PAT }}
+          NIFI_RUNTIME_PAT: ${{ secrets.NIFI_RUNTIME_PAT }}
+          RUNTIME_NAME: ${{ steps.name.outputs.runtime_name }}
         run: |
           python scripts/ci/teardown_ci_runtime.py \
-            --config "${{ matrix.item.test_yaml }}" \
-            --runtime-name "${{ steps.name.outputs.runtime_name }}" || true
+            --config "$TEST_YAML" \
+            --runtime-name "$RUNTIME_NAME" || true
 
       - name: Comment Result
         uses: actions/github-script@v9
         if: always()
+        env:
+          RUNTIME_NAME: ${{ steps.name.outputs.runtime_name }}
+          PROVISION_OUTCOME: ${{ steps.provision.outcome }}
+          DEPLOY_OUTCOME: ${{ steps.deploy.outcome }}
+          TESTS_OUTCOME: ${{ steps.tests.outcome }}
+          DO_NOT_CLEAN: ${{ contains(github.event.comment.body, 'do not clean') }}
+          PROVISION_LOG: ${{ steps.provision.outputs.error_log }}
+          DEPLOY_LOG: ${{ steps.deploy.outputs.error_log }}
+          PG_ID: ${{ steps.deploy.outputs.pg_id }}
+          RESULT_FILE: ${{ steps.tests.outputs.result_file }}
+          CHECK_RUN_ID: ${{ steps.check.outputs.id }}
         with:
           script: |
             const fs = require('fs');
-            const flowPath = '${{ matrix.item.flow_path }}';
-            const runtimeName = '${{ steps.name.outputs.runtime_name }}';
-            const provisionOutcome = '${{ steps.provision.outcome }}';
-            const deployOutcome = '${{ steps.deploy.outcome }}';
-            const testsOutcome = '${{ steps.tests.outcome }}';
-            const doNotClean = `${{ contains(github.event.comment.body, 'do not clean') }}` === 'true';
+            const env = process.env;
+            const flowPath = env.FLOW_PATH;
+            const runtimeName = env.RUNTIME_NAME;
+            const provisionOutcome = env.PROVISION_OUTCOME;
+            const deployOutcome = env.DEPLOY_OUTCOME;
+            const testsOutcome = env.TESTS_OUTCOME;
+            const doNotClean = env.DO_NOT_CLEAN === 'true';
             const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
 
             let conclusion = 'success';
@@ -296,7 +323,7 @@ jobs:
               body += `#### \`${flowPath}\`\n\n`;
               body += `**Runtime:** \`${runtimeName}\`\n\n`;
               body += `Runtime provisioning failed — see [workflow run](${runUrl})\n\n`;
-              const provisionLog = '${{ steps.provision.outputs.error_log }}';
+              const provisionLog = env.PROVISION_LOG;
               if (provisionLog) {
                 try {
                   const log = fs.readFileSync(provisionLog, 'utf8').trim();
@@ -314,7 +341,7 @@ jobs:
               body += `#### \`${flowPath}\`\n\n`;
               body += `**Runtime:** \`${runtimeName}\`\n\n`;
               body += `Flow deployment failed — see [workflow run](${runUrl})\n\n`;
-              const deployLog = '${{ steps.deploy.outputs.error_log }}';
+              const deployLog = env.DEPLOY_LOG;
               if (deployLog) {
                 try {
                   const log = fs.readFileSync(deployLog, 'utf8').trim();
@@ -328,9 +355,9 @@ jobs:
               conclusion = 'failure';
               checkSummary = 'Flow deployment failed';
             } else {
-              const pgId = '${{ steps.deploy.outputs.pg_id }}';
+              const pgId = env.PG_ID;
 
-              const resultFile = '${{ steps.tests.outputs.result_file }}';
+              const resultFile = env.RESULT_FILE;
               let testsPassed = 0;
               let testsFailed = 0;
               let testsErrors = 0;
@@ -443,7 +470,7 @@ jobs:
             await github.rest.checks.update({
               owner: context.repo.owner,
               repo: context.repo.repo,
-              check_run_id: ${{ steps.check.outputs.id }},
+              check_run_id: Number(env.CHECK_RUN_ID),
               status: 'completed',
               conclusion,
               completed_at: new Date().toISOString(),
