@@ -31,7 +31,9 @@ second module needs it, move it here rather than copy it.
 import functools
 import importlib
 import inspect
+import json
 import os
+import subprocess
 import sys
 import types
 
@@ -132,6 +134,29 @@ def import_cd_module(monkeypatch):
         return importlib.import_module(module_name)
 
     return _import
+
+
+@pytest.fixture
+def fake_snow(monkeypatch):
+    """Answer snow sql by the first matching statement prefix; return the statements sent.
+
+    An answer is the rows to return, or a function of the SQL returning them.
+    """
+
+    def install(answers):
+        sent = []
+
+        def run(cmd, **kwargs):
+            sql = cmd[cmd.index("-q") + 1]
+            sent.append(sql)
+            rows = next((rows for prefix, rows in answers.items() if sql.startswith(prefix)), [])
+            rows = rows(sql) if callable(rows) else rows
+            return types.SimpleNamespace(returncode=0, stdout=json.dumps(rows), stderr="")
+
+        monkeypatch.setattr(subprocess, "run", run)
+        return sent
+
+    return install
 
 
 class HeaderBodyOnlyError(Exception):

@@ -381,7 +381,12 @@ def apply_deployment_deletes(deleted_deps, conn, errors):
             print(f"[orchestrate] ERROR: {msg}")
             errors.append(msg)
         else:
-            delete_deployment(dep["name"], **conn)
+            try:
+                delete_deployment(dep["name"], **conn)
+            except Exception as e:
+                msg = f"Deployment {dep['name']} delete failed: {format_safe_exception(e)}"
+                print(f"[orchestrate] ERROR: {msg}")
+                errors.append(msg)
 
 
 def orchestrate(changes_path):

@@ -9,26 +9,11 @@ stubbed to answer by statement and to record the SQL sent.
 """
 
 import json
-import subprocess
 import types
 
 import pytest
 
 CONN = {"account_url": "https://MY_ORG-ACCT.snowflakecomputing.com", "pat": "pat", "user": "u", "role": "r"}
-
-
-def _snow(monkeypatch, answers):
-    """Answer snow sql by the first matching statement prefix; record every statement."""
-    sent = []
-
-    def run(cmd, **kwargs):
-        sql = cmd[cmd.index("-q") + 1]
-        sent.append(sql)
-        rows = next((rows for prefix, rows in answers.items() if sql.startswith(prefix)), [])
-        return types.SimpleNamespace(returncode=0, stdout=json.dumps(rows), stderr="")
-
-    monkeypatch.setattr(subprocess, "run", run)
-    return sent
 
 
 # get_runtime_url precedence: configured url, then the DESCRIBE row's server_url, then the key-derived URL.
@@ -59,7 +44,7 @@ _RUNTIME_ROW = {"name": "RT", "deployment": "D", "database_name": "DB", "schema_
     ],
 )
 def test_plan_and_apply_connect_to_the_same_runtime_url(
-    tmp_path, fake_nipyapi, import_cd_module, monkeypatch, config_url, describe_row, expected
+    tmp_path, fake_nipyapi, import_cd_module, monkeypatch, fake_snow, config_url, describe_row, expected
 ):
     connected = []
     fake_nipyapi.profiles.switch = lambda config: connected.append(config["nifi_url"])
@@ -79,7 +64,7 @@ def test_plan_and_apply_connect_to_the_same_runtime_url(
     plan_side = import_cd_module("describe_live_state", {
         "describe_nifi_state": types.SimpleNamespace(describe_nifi_state=lambda **kwargs: {}),
     })
-    _snow(monkeypatch, answers)
+    fake_snow(answers)
     plan_side.build_live_state(str(config), conn=CONN)
     plan_url = connected.pop()
 
@@ -90,7 +75,7 @@ def test_plan_and_apply_connect_to_the_same_runtime_url(
             remove_runtime_nifi=lambda rt, runtime_url: None,
         ),
     })
-    sent = _snow(monkeypatch, answers)
+    sent = fake_snow(answers)
     apply_side.apply_runtime_modification({"new": runtime, "old": runtime}, CONN)
 
     assert plan_url == expected
@@ -101,9 +86,9 @@ def test_plan_and_apply_connect_to_the_same_runtime_url(
 
 
 # G5: display_name and comment reach CREATE/ALTER OPENFLOW RUNTIME as escaped SQL string literals.
-def test_runtime_create_and_alter_quote_display_name_and_comment(import_cd_module, monkeypatch):
+def test_runtime_create_and_alter_quote_display_name_and_comment(import_cd_module, fake_snow):
     module = import_cd_module("manage_runtime")
-    sent = _snow(monkeypatch, {"DESCRIBE": [{"status": "ACTIVE"}]})
+    sent = fake_snow({"DESCRIBE": [{"status": "ACTIVE"}]})
 
     module.create_runtime("RT", "D", "DB", "S", "SMALL", 1, 2, "ROLE", display_name="it's", comment="a\\b", **CONN)
     module.alter_runtime("RT", "DB", "S", {"comment": {"new": "it's"}}, **CONN)

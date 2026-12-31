@@ -14,7 +14,7 @@
 # limitations under the License.
 
 #!/usr/bin/env python3
-from snowflake_sql import describe, run_create, snow_sql, sql_string, wait_status
+from snowflake_sql import col, describe, run_create, snow_sql, sql_string, wait_status
 
 
 def create_deployment(name, deployment_type, display_name=None, comment=None, **kwargs):
@@ -59,7 +59,7 @@ def wait_deployment_status(name, target_statuses, timeout=600, **kwargs):
 def terminate_deployment(name, **kwargs):
     print(f"[deployment] Terminating {name}...")
     snow_sql(f"ALTER OPENFLOW DEPLOYMENT {name} TERMINATE", **kwargs)
-    wait_deployment_status(name, ["DELETED"], **kwargs)
+    wait_deployment_status(name, ["TERMINATED", "TERMINATE_FAILED"], **kwargs)
     print(f"[deployment] Terminated {name}")
 
 
@@ -70,5 +70,7 @@ def drop_deployment(name, **kwargs):
 
 
 def delete_deployment(name, **kwargs):
-    terminate_deployment(name, **kwargs)
+    """Terminate the deployment, unless it already is, then drop it."""
+    if col(describe_deployment(name, **kwargs), "status") != "TERMINATED":
+        terminate_deployment(name, **kwargs)
     drop_deployment(name, **kwargs)
