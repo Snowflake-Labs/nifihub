@@ -200,7 +200,7 @@ root_pg_controller_services:
       Max Wait Time: "#{Shared Query Timeout}"
 ```
 
-NiFi Hub uses the root process group's existing parameter context, or creates and attaches `Root Parameter Context` when none exists. Provider contexts matching the regex are inherited additively, direct parameters are created or updated as non-sensitive values, and assets are uploaded and bound. To update asset content, change the asset filename; removing a declaration leaves the inherited contexts, parameters, assets, and bindings intact.
+NiFi Hub uses the root process group's existing parameter context, or creates and attaches `Root Parameter Context` when none exists. Provider contexts matching the regex are inherited additively, direct parameters are created or updated as non-sensitive values, and assets are uploaded and bound. Changed content under the same asset name replaces the asset on the next apply; removing a declaration leaves the inherited contexts, parameters, assets, and bindings intact.
 
 After the run, open `https://localhost:8443/nifi` and you should see the Hello World flow running on the canvas.
 

@@ -19,7 +19,7 @@ import re
 import nipyapi
 
 from environment_config import resolve_value, root_parameter_context_problems
-from manage_parameters import append_inherited_contexts, apply_parameter_plan, ensure_asset
+from manage_parameters import apply_parameters
 from safe_exceptions import format_safe_exception
 
 
@@ -88,13 +88,20 @@ def reconcile_root_parameter_context(spec, provider_context_names=None):
         matched = [n for n in (provider_context_names or []) if re.fullmatch(pattern, n)]
         if not matched:
             print(f"[root-parameter-context] No provider contexts matched pattern '{pattern}'")
-        append_inherited_contexts(context_id, matched)
+        else:
+            apply_parameters(_LABEL, context_id=context_id, inherited_contexts=matched)
 
-    plan = nipyapi.parameters.plan_parameter_changes(
-        context_id,
-        target_values={
-            **{k: resolve_value(v) for k, v in parameters.items()},
-            **{a["parameter"]: ensure_asset(context_id, a) for a in assets},
-        },
-    )
-    apply_parameter_plan(plan, _LABEL)
+    for asset in assets:
+        try:
+            result = nipyapi.ci.upload_asset(
+                context_id=context_id, url=asset["url"], filename=asset["name"], param_name=asset["parameter"]
+            )
+        except Exception as exc:
+            raise RuntimeError(f"[assets] Asset '{asset['name']}': {format_safe_exception(exc)}") from None
+        action = "Uploaded" if result["uploaded"] == "true" else "Using existing"
+        print(f"[assets] {action} asset '{result['asset_name']}' in '{result['context_name']}'")
+        if result["parameter_updated"] == "true":
+            print(f"[params]   bind: '{asset['parameter']}' -> asset '{result['asset_name']}'")
+
+    if parameters:
+        apply_parameters(_LABEL, context_id=context_id, overrides={k: resolve_value(v) for k, v in parameters.items()})

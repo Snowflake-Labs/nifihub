@@ -20,41 +20,30 @@ from environment_config import asset_spec_problems, resolve_value
 from safe_exceptions import format_safe_exception
 
 
-def ensure_asset(context_id, asset_spec):
-    """Return the context's asset with the spec's name, downloading and uploading it if absent."""
+def apply_parameters(label, **kwargs):
+    """Run nipyapi.ci.apply_parameters, failing on its errors and logging what it changed."""
     try:
-        result = nipyapi.ci.upload_asset(context_id=context_id, url=asset_spec["url"], filename=asset_spec["name"])
+        result = nipyapi.ci.apply_parameters(**kwargs)
     except Exception as exc:
-        raise RuntimeError(f"[assets] Asset '{asset_spec['name']}': {format_safe_exception(exc)}") from None
-    action = "Uploaded" if result["uploaded"] == "true" else "Using existing"
-    print(f"[assets] {action} asset '{result['asset_name']}' in '{result['context_name']}'")
-    return {"id": result["asset_id"], "name": result["asset_name"]}
-
-
-
-def append_inherited_contexts(context_id, context_names):
-    """Add contexts, by name, to the end of a context's inheritance; no update when all are already there."""
-    pc = nipyapi.parameters.get_parameter_context(context_id, identifier_type="id")
-    if nipyapi.parameters.set_inherited_parameter_contexts(
-        pc, context_names, mode="append", greedy=False, identifier_type="name", skip_unchanged=True
-    ):
-        print(f"[params] Inherited contexts of '{pc.component.name}' now include {list(context_names)}")
-
-
-def apply_parameter_plan(plan, label):
-    """Fail on plan errors, then submit the plan's changes, one update per context."""
-    if plan["errors"]:
-        raise RuntimeError(f"[params] {label}: " + "; ".join(plan["errors"]))
-    for warning in plan["warnings"]:
+        raise RuntimeError(f"[params] {label}: {format_safe_exception(exc)}") from None
+    if result.get("errors"):
+        raise RuntimeError(f"[params] {label}: " + result["errors"])
+    if result["inherited_added"]:
+        print(f"[params] Inherited contexts of '{result['context_name']}' now include {result['inherited_added']}")
+    for asset in result["assets"]:
+        action = "Uploaded" if asset["uploaded"] == "true" else "Using existing"
+        print(f"[assets] {action} asset '{asset['name']}' in '{asset['context']}'")
+    for warning in result["warnings"].split(" | ") if result.get("warnings") else []:
         print(f"[params] WARNING: {warning}")
-    changed = [e for e in plan["entries"] if e["action"] != "UNCHANGED"]
+    if not result["plan"]:
+        return
+    changed = [e for e in result["plan"] if e["action"] != "UNCHANGED"]
     if not changed:
         print(f"[params] {label}: all parameters up-to-date")
         return
     for entry in changed:
         print(f"[params]   {entry['action'].lower()}: {entry['detail']}")
-    contexts = nipyapi.parameters.apply_parameter_changes(plan)
-    print(f"[params] {label}: {len(changed)} change(s) in {len(contexts)} context(s)")
+    print(f"[params] {label}: {len(changed)} change(s) in {result['contexts_modified']} context(s)")
 
 
 def reconcile_flow_parameter_state(pg_id, pg_name, parameters=None, overrides=None, assets=None, inherit=None):
@@ -67,7 +56,8 @@ def reconcile_flow_parameter_state(pg_id, pg_name, parameters=None, overrides=No
 
     Inherited contexts are appended and assets uploaded and bound before the
     plan is checked; a plan error, such as a declared parameter the contexts do
-    not define, means no parameter values are written for the flow.
+    not define, means no parameter values are written for the flow. An asset
+    for a parameter no context defines is a plan error, and no asset is uploaded.
     """
     parameters, overrides, assets, inherit = parameters or {}, overrides or {}, assets or [], inherit or []
     if not (parameters or overrides or assets or inherit):
@@ -76,23 +66,15 @@ def reconcile_flow_parameter_state(pg_id, pg_name, parameters=None, overrides=No
     pc_ref = nipyapi.canvas.get_process_group(pg_id, "id").component.parameter_context
     if not pc_ref:
         raise RuntimeError(f"[params] {label} declares parameters but has no parameter context")
-
     problems = asset_spec_problems(assets, parameters)
     if problems:
         raise RuntimeError(f"[params] {label}: " + "; ".join(problems))
 
-    if inherit:
-        append_inherited_contexts(pc_ref.id, inherit)
-
-    ownership = nipyapi.parameters.get_parameter_ownership_map(pc_ref.id)
-    unknown = sorted(a["parameter"] for a in assets if a["parameter"] not in ownership)
-    if unknown:
-        raise RuntimeError(f"[params] {label}: asset parameters not found in any context: {', '.join(unknown)}")
-    bindings = {a["parameter"]: ensure_asset(ownership[a["parameter"]]["context_id"], a) for a in assets}
-
-    plan = nipyapi.parameters.plan_parameter_changes(
-        pc_ref.id,
-        owner_values={**{k: resolve_value(v) for k, v in parameters.items()}, **bindings},
-        target_values={k: resolve_value(v) for k, v in overrides.items()},
+    apply_parameters(
+        label,
+        process_group_id=pg_id,
+        parameters={k: resolve_value(v) for k, v in parameters.items()},
+        overrides={k: resolve_value(v) for k, v in overrides.items()},
+        assets=[{"parameter": a["parameter"], "url": a["url"], "name": a["name"]} for a in assets],
+        inherited_contexts=inherit,
     )
-    apply_parameter_plan(plan, label)

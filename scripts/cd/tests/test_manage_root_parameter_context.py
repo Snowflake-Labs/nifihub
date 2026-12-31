@@ -4,9 +4,10 @@
 
 """NiFi Hub's mapping of root and flow parameter specs into nipyapi.
 
-nipyapi owns planning (routing, CREATE/UPDATE/BIND/UNCHANGED, sensitivity) and
-asset reuse; its own suite tests them. These tests record what NiFi Hub passes
-to nipyapi and return canned results, and keep NiFi Hub's own refusals.
+nipyapi owns planning (routing, CREATE/UPDATE/BIND/UNCHANGED, sensitivity),
+inheritance and asset reuse; its own suite tests them. These tests record what
+NiFi Hub passes to nipyapi and return canned results, and keep NiFi Hub's own
+refusals and reporting.
 """
 
 import inspect
@@ -14,6 +15,8 @@ import types
 
 import nipyapi as _real_nipyapi
 import pytest
+
+from conftest import HeaderBodyOnlyError
 
 
 def _ns(**attrs):
@@ -25,14 +28,17 @@ def _param(name, value=None, sensitive=False, refs=0):
     return _ns(parameter=_ns(name=name, value=value, sensitive=sensitive, referenced_assets=refs))
 
 
-def _changed_plan(_args):
-    return {"errors": [], "warnings": [], "entries": [{"action": "UPDATE", "detail": "canned"}], "changes": {}}
+def _applied(args):
+    plan = [{"action": "UPDATE", "detail": "canned"}] if args.get("parameters") or args.get("overrides") else []
+    return {
+        "context_name": "Live", "inherited_added": [], "assets": [], "plan": plan, "contexts_modified": "1",
+    }
 
 
 class _Recorder:
     """Records each nipyapi call, by argument name, and returns a canned result."""
 
-    def __init__(self, fake_nipyapi, live_parameters=(), bound="pc-root", ownership=None, plan=_changed_plan):
+    def __init__(self, fake_nipyapi, live_parameters=(), bound="pc-root", applied=_applied):
         self.calls = []
         context = _ns(id="ctx", component=_ns(name="Live", parameters=list(live_parameters)))
         results = {
@@ -42,13 +48,10 @@ class _Recorder:
             "parameters.ensure_parameter_context": lambda a: _ns(id="pc-new"),
             "parameters.assign_context_to_process_group": lambda a: None,
             "parameters.get_parameter_context": lambda a: context,
-            "parameters.set_inherited_parameter_contexts": lambda a: None,
-            "parameters.get_parameter_ownership_map": lambda a: ownership or {},
-            "parameters.plan_parameter_changes": plan,
-            "parameters.apply_parameter_changes": lambda a: ["ctx"],
+            "ci.apply_parameters": applied,
             "ci.upload_asset": lambda a: {
                 "asset_id": "asset-1", "asset_name": a["filename"], "context_id": a["context_id"],
-                "context_name": "Owner", "uploaded": "true",
+                "context_name": "Owner", "uploaded": "true", "parameter_updated": "true",
             },
         }
         for path, result in results.items():
@@ -62,7 +65,7 @@ class _Recorder:
         def call(*args, **kwargs):
             arguments = dict(signature.bind(*args, **kwargs).arguments)
             self.calls.append((path, arguments))
-            return result(arguments)
+            return result(arguments) if callable(result) else result
 
         return call
 
@@ -70,18 +73,18 @@ class _Recorder:
         return [path for path, _ in self.calls]
 
     def args(self, path):
-        matches = [arguments for name, arguments in self.calls if name == path]
+        matches = self.all_args(path)
         assert len(matches) == 1, f"{path} called {len(matches)} times"
         return matches[0]
+
+    def all_args(self, path):
+        return [arguments for name, arguments in self.calls if name == path]
 
     def writes(self):
         return [n for n in self.names() if n.split(".")[1] in _WRITES]
 
 
-_WRITES = {
-    "ensure_parameter_context", "assign_context_to_process_group", "set_inherited_parameter_contexts",
-    "upload_asset", "apply_parameter_changes",
-}
+_WRITES = {"ensure_parameter_context", "assign_context_to_process_group", "upload_asset", "apply_parameters"}
 
 
 @pytest.fixture
@@ -110,10 +113,9 @@ def test_unbound_root_ensures_and_attaches_root_parameter_context(fake_nipyapi, 
     }
     assert rec.args("ci.upload_asset") == {
         "context_id": "pc-new", "url": "https://example.invalid/driver.jar", "filename": "driver.jar",
+        "param_name": "Database Driver",
     }
-    assert rec.args("parameters.plan_parameter_changes") == {
-        "context_id": "pc-new", "target_values": {"Database Driver": {"id": "asset-1", "name": "driver.jar"}},
-    }
+    assert "ci.apply_parameters" not in rec.names()
 
 
 # Root context selection: a root that already has a context uses it; nothing is created or attached.
@@ -124,7 +126,7 @@ def test_bound_root_context_is_used_and_not_replaced(fake_nipyapi, root_module):
 
     assert "parameters.ensure_parameter_context" not in rec.names()
     assert "parameters.assign_context_to_process_group" not in rec.names()
-    assert rec.args("parameters.plan_parameter_changes")["context_id"] == "pc-bound"
+    assert rec.args("ci.apply_parameters")["context_id"] == "pc-bound"
 
 
 # _check_existing: an asset target whose live form the spec cannot own is refused before any write.
@@ -143,7 +145,6 @@ def test_incompatible_asset_parameter_is_refused_before_upload(fake_nipyapi, roo
         root_module.reconcile_root_parameter_context({"assets": [_asset_spec()]})
 
     assert rec.writes() == []
-    assert "parameters.plan_parameter_changes" not in rec.names()
 
 
 # _check_existing: a direct parameter that is sensitive or asset-bound in NiFi is refused before any write.
@@ -206,8 +207,8 @@ def test_flow_spec_problems_fail_before_any_write(fake_nipyapi, params_module):
     assert rec.writes() == []
 
 
-# Inheritance: provider names are selected by re.fullmatch and appended by name, skipping unchanged.
-def test_provider_contexts_are_selected_by_fullmatch_and_appended(fake_nipyapi, root_module):
+# Inheritance: provider names are selected by re.fullmatch and passed to nipyapi as inherited contexts.
+def test_provider_contexts_are_selected_by_fullmatch_and_inherited(fake_nipyapi, root_module):
     rec = _Recorder(fake_nipyapi)
 
     root_module.reconcile_root_parameter_context(
@@ -215,11 +216,9 @@ def test_provider_contexts_are_selected_by_fullmatch_and_appended(fake_nipyapi, 
         provider_context_names=["Base", "XBase", "Provider POSTGRES", "Provider POSTGRES_OLD"],
     )
 
-    call = rec.args("parameters.set_inherited_parameter_contexts")
-    assert call["inherited"] == ["Base", "Provider POSTGRES"]
-    assert (call["mode"], call["greedy"], call["identifier_type"], call["skip_unchanged"]) == (
-        "append", False, "name", True,
-    )
+    assert rec.args("ci.apply_parameters") == {
+        "context_id": "pc-root", "inherited_contexts": ["Base", "Provider POSTGRES"],
+    }
 
 
 # Inheritance: a pattern that matches nothing is not an error and adds nothing.
@@ -231,18 +230,17 @@ def test_unmatched_provider_pattern_adds_nothing_and_continues(fake_nipyapi, roo
         provider_context_names=["Provider POSTGRES"],
     )
 
-    assert rec.args("parameters.set_inherited_parameter_contexts")["inherited"] == []
-    assert "parameters.apply_parameter_changes" in rec.names()
+    assert rec.args("ci.apply_parameters") == {"context_id": "pc-root", "overrides": {"Timeout": "30 sec"}}
 
 
-# Direct parameters go to target_values; a None value survives resolve_value to clear the parameter.
-def test_direct_parameters_map_to_target_values_with_none_kept(fake_nipyapi, root_module):
+# Direct root parameters are overrides in the root context; a None value survives resolve_value to clear it.
+def test_direct_parameters_map_to_overrides_with_none_kept(fake_nipyapi, root_module):
     rec = _Recorder(fake_nipyapi)
 
     root_module.reconcile_root_parameter_context({"parameters": {"Change": "new", "Clear": None}})
 
-    assert rec.args("parameters.plan_parameter_changes") == {
-        "context_id": "pc-root", "target_values": {"Change": "new", "Clear": None},
+    assert rec.args("ci.apply_parameters") == {
+        "context_id": "pc-root", "overrides": {"Change": "new", "Clear": None},
     }
 
 
@@ -255,7 +253,7 @@ def test_direct_parameters_resolve_github_vars(fake_nipyapi, root_module, monkey
         {"parameters": {"Shared Query Timeout": "${{ vars.QUERY_TIMEOUT }}"}}
     )
 
-    assert rec.args("parameters.plan_parameter_changes")["target_values"] == {"Shared Query Timeout": "45 sec"}
+    assert rec.args("ci.apply_parameters")["overrides"] == {"Shared Query Timeout": "45 sec"}
 
 
 # Root parameters are non-sensitive, so a ${{ secrets }} reference is refused before NiFi is touched.
@@ -273,8 +271,8 @@ def test_github_secret_refs_in_direct_parameters_are_refused(fake_nipyapi, root_
     assert rec.calls == []
 
 
-# Order: inherit first (so planning sees inherited ownership), then upload, then plan, then apply.
-def test_root_reconcile_inherits_then_uploads_then_plans_then_applies(fake_nipyapi, root_module):
+# Order: inherit first (so asset binding sees inherited ownership), then upload and bind, then values.
+def test_root_reconcile_inherits_then_uploads_then_applies_values(fake_nipyapi, root_module):
     rec = _Recorder(fake_nipyapi)
 
     root_module.reconcile_root_parameter_context(
@@ -286,14 +284,36 @@ def test_root_reconcile_inherits_then_uploads_then_plans_then_applies(fake_nipya
         provider_context_names=["Provider POSTGRES"],
     )
 
-    steps = [n for n in rec.names() if n in (
-        "parameters.set_inherited_parameter_contexts", "ci.upload_asset",
-        "parameters.plan_parameter_changes", "parameters.apply_parameter_changes",
-    )]
+    steps = [(n, sorted(a)) for n, a in rec.calls if n in ("ci.apply_parameters", "ci.upload_asset")]
     assert steps == [
-        "parameters.set_inherited_parameter_contexts", "ci.upload_asset",
-        "parameters.plan_parameter_changes", "parameters.apply_parameter_changes",
+        ("ci.apply_parameters", ["context_id", "inherited_contexts"]),
+        ("ci.upload_asset", ["context_id", "filename", "param_name", "url"]),
+        ("ci.apply_parameters", ["context_id", "overrides"]),
     ]
+
+
+# Root plan errors fail the apply with nipyapi's errors.
+def test_root_plan_errors_fail(fake_nipyapi, root_module):
+    _Recorder(fake_nipyapi, applied={"errors": "Parameter 'X' is sensitive"})
+
+    with pytest.raises(RuntimeError, match=r"^\[params\] root parameter context: Parameter 'X' is sensitive$"):
+        root_module.reconcile_root_parameter_context({"parameters": {"X": "v"}})
+
+
+# Root asset failures are reported without the exception's headers or body.
+def test_root_asset_failure_is_reported_safely(fake_nipyapi, root_module):
+    rec = _Recorder(fake_nipyapi)
+
+    def fail(**kwargs):
+        raise HeaderBodyOnlyError()
+
+    fake_nipyapi.ci.upload_asset = fail
+
+    with pytest.raises(RuntimeError) as exc:
+        root_module.reconcile_root_parameter_context({"assets": [_asset_spec()], "parameters": {"T": "1"}})
+
+    assert str(exc.value) == "[assets] Asset 'driver.jar': HeaderBodyOnlyError"
+    assert "ci.apply_parameters" not in rec.names()
 
 
 # An absent spec means NiFi Hub does not manage the root context.
@@ -306,58 +326,96 @@ def test_absent_root_spec_is_noop(fake_nipyapi, root_module):
     assert rec.calls == []
 
 
-_FLOW_OWNERSHIP = {"Database Driver": {"context_id": "pc-shared"}, "Host": {"context_id": "pc-shared"}}
-
-
-# Flow assets upload to the context that owns the parameter, and the binding goes to owner_values.
-def test_flow_asset_uploads_to_owner_context_and_binds_as_owner_value(fake_nipyapi, params_module):
-    rec = _Recorder(fake_nipyapi, ownership=_FLOW_OWNERSHIP)
-
-    params_module.reconcile_flow_parameter_state("flow-pg", "Example Flow", assets=[_asset_spec()])
-
-    assert rec.args("ci.upload_asset")["context_id"] == "pc-shared"
-    assert rec.args("parameters.plan_parameter_changes") == {
-        "context_id": "pc-flow",
-        "owner_values": {"Database Driver": {"id": "asset-1", "name": "driver.jar"}},
-        "target_values": {},
-    }
-
-
-# Flow mapping: parameters and asset bindings go to owner_values, overrides to target_values.
-def test_flow_parameters_and_bindings_are_owner_values_and_overrides_are_target_values(fake_nipyapi, params_module):
-    rec = _Recorder(fake_nipyapi, ownership=_FLOW_OWNERSHIP)
+# Flow mapping: one apply_parameters call with resolved parameters, overrides, assets and inheritance.
+def test_flow_maps_spec_into_one_apply_parameters_call(fake_nipyapi, params_module, monkeypatch):
+    rec = _Recorder(fake_nipyapi)
+    monkeypatch.setenv("GH_VARS_JSON", '{"HOST":"db.example"}')
 
     params_module.reconcile_flow_parameter_state(
         "flow-pg",
         "Example Flow",
-        parameters={"Host": "new"},
+        parameters={"Host": "${{ vars.HOST }}", "Clear": None},
         overrides={"Port": "6543"},
-        assets=[_asset_spec()],
+        assets=[{**_asset_spec(), "extra": "ignored"}],
+        inherit=["Provider POSTGRES"],
     )
 
-    assert rec.args("parameters.plan_parameter_changes") == {
-        "context_id": "pc-flow",
-        "owner_values": {"Host": "new", "Database Driver": {"id": "asset-1", "name": "driver.jar"}},
-        "target_values": {"Port": "6543"},
+    assert rec.args("ci.apply_parameters") == {
+        "process_group_id": "flow-pg",
+        "parameters": {"Host": "db.example", "Clear": None},
+        "overrides": {"Port": "6543"},
+        "assets": [_asset_spec()],
+        "inherited_contexts": ["Provider POSTGRES"],
     }
 
 
-# apply_parameter_plan: plan errors fail the flow and nothing is applied.
-def test_flow_plan_errors_fail_without_applying(fake_nipyapi, params_module):
-    plan = {"errors": ["Parameter 'Missing' not found"], "warnings": [], "entries": [], "changes": {}}
-    rec = _Recorder(fake_nipyapi, ownership=_FLOW_OWNERSHIP, plan=lambda a: plan)
+# Flow reporting: inheritance, assets, warnings, changed entries and the summary are logged.
+def test_flow_logs_result(fake_nipyapi, params_module, capsys):
+    result = {
+        "context_name": "Flow Ctx", "inherited_added": ["Provider POSTGRES"],
+        "assets": [{"name": "driver.jar", "context": "Shared", "uploaded": "false"}],
+        "warnings": "w1 | w2",
+        "plan": [
+            {"action": "UPDATE", "detail": "Host in Shared"},
+            {"action": "UNCHANGED", "detail": "Port in Flow Ctx"},
+        ],
+        "contexts_modified": "1",
+    }
+    _Recorder(fake_nipyapi, applied=result)
 
-    with pytest.raises(RuntimeError, match=r"^\[params\] flow 'Example Flow': Parameter 'Missing' not found$"):
-        params_module.reconcile_flow_parameter_state("flow-pg", "Example Flow", parameters={"Missing": "x"})
+    params_module.reconcile_flow_parameter_state("flow-pg", "Example Flow", parameters={"Host": "h"})
 
-    assert "parameters.apply_parameter_changes" not in rec.names()
+    assert capsys.readouterr().out.splitlines() == [
+        "[params] Inherited contexts of 'Flow Ctx' now include ['Provider POSTGRES']",
+        "[assets] Using existing asset 'driver.jar' in 'Shared'",
+        "[params] WARNING: w1",
+        "[params] WARNING: w2",
+        "[params]   update: Host in Shared",
+        "[params] flow 'Example Flow': 1 change(s) in 1 context(s)",
+    ]
 
 
-# An asset whose parameter no context defines fails before anything is uploaded.
-def test_flow_unknown_asset_parameter_fails_before_upload(fake_nipyapi, params_module):
-    rec = _Recorder(fake_nipyapi, ownership={"Host": {"context_id": "pc-shared"}})
+# Flow reporting: a plan with no changes says so.
+def test_flow_unchanged_plan_reports_up_to_date(fake_nipyapi, params_module, capsys):
+    result = {"context_name": "F", "inherited_added": [], "assets": [], "contexts_modified": "0",
+              "plan": [{"action": "UNCHANGED", "detail": "Host"}]}
+    _Recorder(fake_nipyapi, applied=result)
 
-    with pytest.raises(RuntimeError, match="asset parameters not found in any context: Database Driver"):
+    params_module.reconcile_flow_parameter_state("flow-pg", "Example Flow", parameters={"Host": "h"})
+
+    assert capsys.readouterr().out == "[params] flow 'Example Flow': all parameters up-to-date\n"
+
+
+# Flow plan errors, such as an undefined parameter or asset parameter, fail the flow with nipyapi's errors.
+def test_flow_plan_errors_fail(fake_nipyapi, params_module):
+    errors = "Asset parameter 'Database Driver' is not defined in F or the contexts it inherits"
+    _Recorder(fake_nipyapi, applied={"errors": errors})
+
+    with pytest.raises(RuntimeError, match=rf"^\[params\] flow 'Example Flow': {errors}$"):
         params_module.reconcile_flow_parameter_state("flow-pg", "Example Flow", assets=[_asset_spec()])
 
+
+# Flow exceptions from nipyapi are reported without headers or body.
+def test_flow_exception_is_reported_safely(fake_nipyapi, params_module):
+    def fail(a):
+        raise HeaderBodyOnlyError()
+
+    _Recorder(fake_nipyapi, applied=fail)
+
+    with pytest.raises(RuntimeError) as exc:
+        params_module.reconcile_flow_parameter_state("flow-pg", "Example Flow", inherit=["Missing"])
+
+    assert str(exc.value) == "[params] flow 'Example Flow': HeaderBodyOnlyError"
+
+
+# A flow with nothing declared is not touched; a flow without a parameter context fails before any write.
+def test_flow_early_returns_and_missing_context(fake_nipyapi, params_module):
+    rec = _Recorder(fake_nipyapi)
+
+    params_module.reconcile_flow_parameter_state("flow-pg", "Example Flow")
+    assert rec.calls == []
+
+    fake_nipyapi.canvas.get_process_group = lambda *a, **k: _ns(component=_ns(parameter_context=None))
+    with pytest.raises(RuntimeError, match="has no parameter context"):
+        params_module.reconcile_flow_parameter_state("flow-pg", "Example Flow", parameters={"Host": "h"})
     assert rec.writes() == []
