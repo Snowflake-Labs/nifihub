@@ -22,6 +22,10 @@ test calls. The stubs are strict: a stubbed function must exist in the
 installed nipyapi, and every call is checked against the real signature. A
 nipyapi release that removes or renames a function, or an argument, that NiFi
 Hub uses therefore fails here.
+
+Layout: this file holds what more than one test module uses. A builder or fake
+used by one module stays in that module, beside the tests that read it; when a
+second module needs it, move it here rather than copy it.
 """
 
 import functools
@@ -128,3 +132,14 @@ def import_cd_module(monkeypatch):
         return importlib.import_module(module_name)
 
     return _import
+
+
+class HeaderBodyOnlyError(Exception):
+    """An error whose text carries HTTP headers and a body, which must not be reported."""
+
+    def __str__(self):
+        return (
+            "HTTP response headers: Set-Cookie: secret-cookie\n"
+            "Authorization: Bearer token\n"
+            "HTTP response body: sensitive body"
+        )

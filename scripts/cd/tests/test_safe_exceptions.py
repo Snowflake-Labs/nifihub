@@ -4,20 +4,13 @@
 
 import pytest
 
+from conftest import HeaderBodyOnlyError
+
 
 class _ApiError(Exception):
     def __init__(self, status=None, reason=None):
         super().__init__("HTTP response headers: Set-Cookie: secret\nHTTP response body: sensitive")
         self.status, self.reason = status, reason
-
-
-class _HeaderBodyOnlyError(Exception):
-    def __str__(self):
-        return (
-            "HTTP response headers: Set-Cookie: secret-cookie\n"
-            "Authorization: Bearer token\n"
-            "HTTP response body: sensitive body"
-        )
 
 
 # The one shared sanitiser: an API error reports only its status and reason; otherwise response
@@ -28,7 +21,7 @@ class _HeaderBodyOnlyError(Exception):
         (_ApiError(409, "Conflict"), "HTTP 409 Conflict"),
         (_ApiError(status=500), "HTTP 500"),
         (_ApiError(reason="Forbidden"), "Forbidden"),
-        (_HeaderBodyOnlyError(), "_HeaderBodyOnlyError"),
+        (HeaderBodyOnlyError(), "HeaderBodyOnlyError"),
         (RuntimeError("lookup failed\nCookie: abc"), "lookup failed Cookie: [redacted]"),
     ],
 )

@@ -18,6 +18,8 @@ import types
 
 import pytest
 
+from conftest import HeaderBodyOnlyError
+
 
 def _entity(
     component_id,
@@ -52,15 +54,6 @@ def _entity(
 
 def _load_manage_flows(import_cd_module, fake_nipyapi):
     return import_cd_module("manage_flows", {"nipyapi": fake_nipyapi})
-
-
-class _HeaderBodyOnlyError(Exception):
-    def __str__(self):
-        return (
-            "HTTP response headers: Set-Cookie: secret-cookie\n"
-            "Authorization: Bearer token\n"
-            "HTTP response body: sensitive body"
-        )
 
 
 @pytest.mark.parametrize("url", [
@@ -98,7 +91,7 @@ def test_configure_nifi_switches_with_token_or_login(import_cd_module, fake_nipy
 
 def test_nifi_session_wraps_connect_errors_and_disconnects(import_cd_module, fake_nipyapi, monkeypatch):
     resets = []
-    fake_nipyapi.profiles.switch = lambda config: (_ for _ in ()).throw(_HeaderBodyOnlyError())
+    fake_nipyapi.profiles.switch = lambda config: (_ for _ in ()).throw(HeaderBodyOnlyError())
     fake_nipyapi.security.reset_service_connections = lambda service=None: resets.append(service)
     monkeypatch.setattr(fake_nipyapi.config.nifi_config, "host", "https://previous/nifi-api")
     module = _load_manage_flows(import_cd_module, fake_nipyapi)
@@ -150,7 +143,7 @@ def _flows(fake_nipyapi, pg_id):
 
 def test_delete_flows_wraps_lookup_errors(import_cd_module, fake_nipyapi):
     def unreachable(identifier, identifier_type="name", greedy=True, parent_pg="root", descendants=True, strict=False):
-        raise _HeaderBodyOnlyError()
+        raise HeaderBodyOnlyError()
 
     fake_nipyapi.canvas.get_process_group = unreachable
     module = _load_manage_flows(import_cd_module, fake_nipyapi)
