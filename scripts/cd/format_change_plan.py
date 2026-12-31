@@ -436,7 +436,10 @@ def format_change_plan(diff_result):
 
     for dep in deployments.get("to_delete", []):
         lines.append(f"### Deployment: `{dep['name']}` :wastebasket:")
-        lines.append("Exists in environment but **not in YAML** — will be deleted\n")
+        lines.append("Removed from YAML — will be **deleted** with its runtimes\n")
+        for rt in dep.get("runtimes_to_delete", []):
+            lines.append(f"- `{rt['name']}` :wastebasket:")
+        lines.append("")
 
     lines.append("---")
     if has_any_changes:

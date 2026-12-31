@@ -96,6 +96,13 @@ def _diff_base():
     return "HEAD~1"
 
 
+def _resolve(rev):
+    """rev as a commit SHA, so a later job resolves the same commit; rev itself if unknown."""
+    shown = subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"],
+                           capture_output=True, text=True)
+    return shown.stdout.strip() if shown.returncode == 0 else rev
+
+
 def github_environment(cfg, config_env):
     """The GitHub Environment whose secrets a config's runs use."""
     return (cfg or {}).get("account", {}).get("github_environment", config_env)
@@ -147,10 +154,11 @@ def items_for(paths, pinned_base=None):
     return items, errors
 
 
-def write_outputs(items, output_path=None):
+def write_outputs(items, output_path=None, base_sha=""):
     lines = [
         f"has_changes={'true' if items else 'false'}",
         f"items={json.dumps(items)}",
+        f"base_sha={base_sha}",
     ]
     output = "\n".join(lines) + "\n"
     if output_path:
@@ -173,10 +181,10 @@ def main(argv=None):
         if not os.path.isfile(path):
             print(f"Error: {path} not found", file=sys.stderr)
             sys.exit(1)
-        paths, pinned = [path], None
+        paths, pinned, base = [path], None, _diff_base()
     elif args.pr_base:
         print(f"[detect] Diffing {args.pr_base} against HEAD")
-        paths, pinned = _changed_configs(args.pr_base), args.pr_base
+        paths, pinned, base = _changed_configs(args.pr_base), args.pr_base, args.pr_base
     else:
         base = _diff_base()
         print(f"[detect] Diffing {base} against HEAD")
@@ -187,7 +195,7 @@ def main(argv=None):
         for error in errors:
             print(f"Error: {error}", file=sys.stderr)
         sys.exit(1)
-    write_outputs(items, args.output)
+    write_outputs(items, args.output, base_sha=_resolve(base))
 
 
 if __name__ == "__main__":

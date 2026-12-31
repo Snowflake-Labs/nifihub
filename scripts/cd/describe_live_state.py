@@ -111,8 +111,16 @@ def get_network_rules_for_runtime(runtime_name, database, schema, conn):
     return rules
 
 
-def build_live_state(config_path, conn=None):
+def removed_deployments(config, previous_config):
+    """Deployments in the previous config that the current config no longer lists."""
+    current = {d["name"].upper() for d in config.get("deployments", [])}
+    return [d for d in (previous_config or {}).get("deployments", []) if d["name"].upper() not in current]
+
+
+def build_live_state(config_path, conn=None, previous_config_path=None):
     config = load_config(config_path)
+    previous_config = load_config(previous_config_path) if previous_config_path else None
+    removed = removed_deployments(config, previous_config)
 
     all_live_deployments = list_deployments(**conn) if conn else []
     all_live_runtimes = list_runtimes(**conn) if conn else []
@@ -120,7 +128,8 @@ def build_live_state(config_path, conn=None):
 
     live_state = {"deployments": []}
 
-    for dep_cfg in config.get("deployments", []):
+    targets = [(d, False) for d in config.get("deployments", [])] + [(d, True) for d in removed]
+    for dep_cfg, is_removed in targets:
         dep_name = dep_cfg["name"]
 
         live_dep = None
@@ -128,6 +137,10 @@ def build_live_state(config_path, conn=None):
             if (col(d, "name") or "").upper() == dep_name.upper():
                 live_dep = d
                 break
+
+        if not live_dep and is_removed:
+            print(f"[live] Deployment {dep_name} removed from config and not found live — nothing to delete")
+            continue
 
         if not live_dep:
             dep_runtimes_cfg = dep_cfg.get("runtimes", [])
@@ -278,6 +291,8 @@ def build_live_state(config_path, conn=None):
 
             dep_entry["runtimes"].append(rt_entry)
 
+        if is_removed:
+            dep_entry["removed_from_config"] = True
         live_state["deployments"].append(dep_entry)
 
     return live_state
@@ -285,18 +300,22 @@ def build_live_state(config_path, conn=None):
 
 def main():
     if len(sys.argv) < 2:
-        print("Usage: describe_live_state.py <config.yaml>", file=sys.stderr)
+        print("Usage: describe_live_state.py <config.yaml> [previous-config.yaml]", file=sys.stderr)
         sys.exit(1)
 
     config_path = sys.argv[1]
+    previous_config_path = sys.argv[2] if len(sys.argv) > 2 else None
     config = load_config(config_path)
-    conn = None if all_configured_runtimes_are_url_managed(config) else conn_from_env()
+    removed = removed_deployments(config, load_config(previous_config_path) if previous_config_path else None)
+    url_only = all_configured_runtimes_are_url_managed(config) and all(
+        deployment_is_url_managed(d) for d in removed)
+    conn = None if url_only else conn_from_env()
     # stdout is the machine-readable JSON contract consumed by diff_live.py.
     # Route diagnostics from nested reconciliation helpers to stderr.
     with redirect_stdout(sys.stderr):
         if conn:
             log_session_identity(**conn)
-        state = build_live_state(config_path, conn)
+        state = build_live_state(config_path, conn, previous_config_path)
     json.dump(state, sys.stdout, indent=2)
     print(file=sys.stdout)
 

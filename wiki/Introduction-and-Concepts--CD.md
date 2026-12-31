@@ -88,6 +88,13 @@ For bound flows, the change plan reports service-binding drift, binding-health w
 
 This gives reviewers a clear picture of the infrastructure impact before merging.
 
+### What Gets Deleted
+
+- Removing a deployment from the config deletes it and its runtimes on apply.
+- Only deployments removed from the config are deleted, never others on the account. A deployment counts as removed when it is in the config at the previous commit (the PR base for validation; the last successfully applied commit for Environment CD, including manual runs) and not in the current config.
+- Removing a runtime from a listed deployment deletes that runtime.
+- Removing an environment directory deletes nothing.
+
 Validation runs each changed config in the GitHub Environment named by its `account.github_environment`, the same environment Environment CD applies it in. For a config that already exists on the base branch, the base branch's value is used: a PR that changes `github_environment` fails validation, and the new environment is used only after merge. A config that is new in the PR uses the environment it names, so protect sensitive GitHub Environments with deployment branch rules or required reviewers.
 
 ### Applying Changes

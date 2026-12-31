@@ -207,3 +207,58 @@ def test_modified_deployment_runtime_delete_uses_the_runtime_session(orchestrate
 
     assert [c for c in calls if c[0] == "remove"] == [("remove", "A", "https://a.invalid/nifi-api")]
     assert nipyapi.config.nifi_config.host is None
+
+
+def _record_teardown(module, calls):
+    module.describe_runtime = lambda *args, **kwargs: {"name": "R"}
+    module._delete_connectors = lambda connectors, *args: calls.append(("connectors_deleted",))
+    module.delete_runtime = lambda name, *args, **kwargs: calls.append(("runtime_deleted", name))
+    module.delete_runtime_eai = lambda name, *args, **kwargs: calls.append(("eai_deleted", name))
+    module.delete_deployment = lambda name, **kwargs: calls.append(("deployment_deleted", name))
+
+
+def _som_rt(name):
+    return {"name": name, "database": "DB", "schema": "S"}
+
+
+def test_deployment_delete_tears_down_runtimes_before_the_deployment(orchestrate):
+    load, calls, _ = orchestrate
+    module = load()
+    _record_teardown(module, calls)
+    errors = []
+
+    module.apply_deployment_deletes([{"name": "D", "runtimes_to_delete": [_som_rt("A"), _som_rt("B")]}], {"role": "r"}, errors)
+
+    assert errors == []
+    assert calls == [
+        ("connectors_deleted",), ("runtime_deleted", "A"), ("eai_deleted", "A"),
+        ("connectors_deleted",), ("runtime_deleted", "B"), ("eai_deleted", "B"),
+        ("deployment_deleted", "D"),
+    ]
+
+
+def test_deployment_is_kept_when_a_runtime_delete_fails(orchestrate):
+    load, calls, _ = orchestrate
+    module = load()
+    _record_teardown(module, calls)
+    module.delete_runtime = lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("boom"))
+    errors = []
+
+    module.apply_deployment_deletes([{"name": "D", "runtimes_to_delete": [_som_rt("A")]}], {"role": "r"}, errors)
+
+    assert errors == ["Runtime A delete failed: boom", "Deployment D not deleted: a runtime delete failed"]
+    assert ("deployment_deleted", "D") not in calls
+
+
+def test_runtime_removed_from_a_listed_deployment_uses_the_same_teardown(orchestrate):
+    load, calls, _ = orchestrate
+    module = load()
+    torn_down = []
+    module.teardown_runtime = lambda rt, conn, errors: torn_down.append(rt["name"]) or True
+
+    module.apply_deployment_modifications([{
+        "name": "D", "runtime_changes": {"created": [], "modified": [], "deleted": [_som_rt("A")]},
+    }], {"role": "r"}, [])
+    module.apply_deployment_deletes([{"name": "E", "runtimes_to_delete": [_som_rt("B")]}], {"role": "r"}, [])
+
+    assert torn_down == ["A", "B"]

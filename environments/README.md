@@ -400,3 +400,9 @@ Remove entries from the YAML and merge. The workflow runs the full delete lifecy
 - **Runtimes**: SUSPEND -> TERMINATE -> DROP
 - **EAIs / Network Rules**: DROP
 - **Deployments**: TERMINATE -> DROP
+
+What is deleted:
+- Removing a deployment from the config deletes it and its runtimes on apply: each runtime's NiFi state, connectors, the runtime and its EAI, then the deployment. The plan on the PR lists the deployment and its runtimes for deletion.
+- Only deployments removed from the config are deleted. A deployment on the account that the config does not list, and did not list at the last applied commit (or the PR base), is never touched, so several configs and manually created deployments can share one account.
+- Removing a runtime from a listed deployment deletes that runtime.
+- Removing an environment directory deletes nothing; delete its deployments from the config and merge first.

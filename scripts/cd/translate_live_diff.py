@@ -191,6 +191,12 @@ def translate(live_diff):
                 "runtime_changes": _runtime_changes(rt_info),
             })
 
+    for dep in deps.get("to_delete", []):
+        changes["deployments"]["deleted"].append({
+            "name": dep["name"],
+            "runtimes_to_delete": dep.get("runtimes_to_delete", []),
+        })
+
     return changes
 
 

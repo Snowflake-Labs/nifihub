@@ -84,3 +84,22 @@ def test_dispatch_runs_the_named_config_in_its_github_environment(repo, capsys):
 def test_dispatch_of_a_missing_config_fails(repo):
     with pytest.raises(SystemExit):
         detect_environments.main(["--env", "nope"])
+
+
+def test_pr_emits_the_pr_base_as_base_sha(repo, capsys):
+    base = _base(repo)
+    _write(repo, "check", "example")
+    _commit(repo)
+    detect_environments.main(["--pr-base", base])
+    assert _outputs(capsys)["base_sha"] == base
+
+
+@pytest.mark.parametrize("args", [[], ["--env", "staging"]])
+def test_push_and_dispatch_emit_the_same_diff_base_as_base_sha(repo, capsys, monkeypatch, args):
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    base = _base(repo)
+    _write(repo, "staging", "staging")
+    (repo / "environments" / "staging" / "config.yaml").write_text("account:\n  name: staging\n# edited\n")
+    _commit(repo)
+    detect_environments.main(args)
+    assert _outputs(capsys)["base_sha"] == base

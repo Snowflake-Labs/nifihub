@@ -19,6 +19,7 @@ jobs:
     outputs:
       environments: ${{ steps.diff.outputs.items }}
       has_changes: ${{ steps.diff.outputs.has_changes }}
+      base_sha: ${{ steps.diff.outputs.base_sha }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -43,6 +44,7 @@ jobs:
     environment: ${{ matrix.item.github_env }}
     env:
       CONFIG_ENV: ${{ matrix.item.config_env }}
+      BASE_SHA: ${{ needs.detect.outputs.base_sha }}
 
     steps:
       - uses: actions/checkout@v7
@@ -83,8 +85,15 @@ jobs:
           GH_SECRETS_JSON: ${{ toJSON(secrets) }}
           GH_VARS_JSON: ${{ toJSON(vars) }}
         run: |
+          if [ -n "$BASE_SHA" ]; then
+            git show "$BASE_SHA:environments/$CONFIG_ENV/config.yaml" > /tmp/previous-config.yaml 2>/dev/null || true
+          fi
           cd scripts/cd
-          python describe_live_state.py "../../environments/$CONFIG_ENV/config.yaml" > /tmp/live-state.json
+          if [ -s /tmp/previous-config.yaml ]; then
+            python describe_live_state.py "../../environments/$CONFIG_ENV/config.yaml" /tmp/previous-config.yaml > /tmp/live-state.json
+          else
+            python describe_live_state.py "../../environments/$CONFIG_ENV/config.yaml" > /tmp/live-state.json
+          fi
           echo "--- Live State ---"
           cat /tmp/live-state.json
 

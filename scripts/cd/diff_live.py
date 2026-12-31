@@ -680,6 +680,16 @@ def diff_live(live_state, config_path):
                 "runtimes": rt_results,
             })
 
+    # Only deployments removed from the config are deleted; any other live
+    # deployment on the account is left alone.
+    for live_dep in live_state.get("deployments", []):
+        if live_dep.get("removed_from_config"):
+            result["deployments"]["to_delete"].append({
+                "name": live_dep["name"],
+                "status": live_dep.get("status", "UNKNOWN"),
+                "runtimes_to_delete": live_dep.get("runtimes", []),
+            })
+
     return result
 
 

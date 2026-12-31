@@ -123,7 +123,7 @@ def test_describe_live_state_main_keeps_diagnostics_out_of_json_stdout(tmp_path,
     monkeypatch.setattr(module, "conn_from_env", lambda **kwargs: {"account_url": "https://acct", "pat": "pat", "user": "user", "role": "ROLE"})
     monkeypatch.setattr(module, "log_session_identity", lambda **conn: print("[preflight] identity"))
 
-    def noisy_build_live_state(_path, _conn):
+    def noisy_build_live_state(_path, _conn, _previous=None):
         print("[helper] diagnostic output")
         return {"deployments": []}
 
@@ -156,7 +156,7 @@ def test_describe_live_state_main_uses_conn_when_not_all_url_managed(tmp_path, m
 
     monkeypatch.setattr(module, "conn_from_env", lambda **kwargs: sentinel_conn)
     monkeypatch.setattr(module, "log_session_identity", lambda **conn: None)
-    monkeypatch.setattr(module, "build_live_state", lambda path, conn=None: built.append(conn) or {"deployments": []})
+    monkeypatch.setattr(module, "build_live_state", lambda path, conn=None, previous=None: built.append(conn) or {"deployments": []})
     monkeypatch.setattr(sys, "argv", ["describe_live_state.py", str(config_path)])
 
     module.main()

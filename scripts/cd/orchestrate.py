@@ -28,7 +28,7 @@ from manage_runtime import (
     create_runtime, alter_runtime, delete_runtime, describe_runtime, get_runtime_url,
     suspend_runtime, resume_runtime
 )
-from environment_config import resolve_value, runtime_is_url_managed
+from environment_config import deployment_is_url_managed, resolve_value, runtime_is_url_managed
 from manage_flows import nifi_session
 from nifi_runtime import apply_nifi, remove_runtime_nifi
 from safe_exceptions import format_safe_exception
@@ -248,28 +248,7 @@ def apply_deployment_modifications(modified_deps, conn, errors):
                 errors.append(msg)
 
         for rt in rtc.get("deleted", []):
-            try:
-                if not runtime_is_url_managed(rt):
-                    if describe_runtime(rt["name"], rt["database"], rt["schema"], **conn) is None:
-                        print(f"[orchestrate] Runtime {rt['name']} not found for role {conn['role']} — skipping delete")
-                        continue
-                else:
-                    print(f"[orchestrate] Runtime {rt['name']} has explicit URL — skipping SOM API delete (NiFi cleanup only)")
-                _delete_connectors(rt.get("connectors", []), rt["database"], rt["schema"], conn)
-                runtime_url = _runtime_url(rt, conn)
-                if runtime_url:
-                    with nifi_session(rt, runtime_url):
-                        remove_runtime_nifi(rt, runtime_url)
-                if not runtime_is_url_managed(rt):
-                    delete_runtime(rt["name"], rt["database"], rt["schema"], **conn)
-                    delete_runtime_eai(
-                        rt["name"], rt.get("network_rules", []),
-                        database=rt["database"], schema=rt["schema"], **conn
-                    )
-            except Exception as e:
-                msg = f"Runtime {rt['name']} delete failed: {format_safe_exception(e)}"
-                print(f"[orchestrate] ERROR: {msg}")
-                errors.append(msg)
+            teardown_runtime(rt, conn, errors)
 
 
 def apply_runtime_modification(mod, conn):
@@ -359,32 +338,50 @@ def apply_runtime_modification(mod, conn):
         suspend_runtime(rt["name"], database, schema, **conn)
 
 
+def teardown_runtime(rt, conn, errors):
+    """Delete one runtime: NiFi state, connectors, the runtime, then its EAI.
+
+    Returns True when the runtime is gone (or was never there).
+    """
+    try:
+        if not runtime_is_url_managed(rt):
+            if describe_runtime(rt["name"], rt["database"], rt["schema"], **conn) is None:
+                print(f"[orchestrate] Runtime {rt['name']} not found for role {conn['role']} — skipping delete")
+                return True
+        else:
+            print(f"[orchestrate] Runtime {rt['name']} has explicit URL — skipping SOM API delete (NiFi cleanup only)")
+        runtime_url = _runtime_url(rt, conn)
+        if runtime_url:
+            with nifi_session(rt, runtime_url):
+                remove_runtime_nifi(rt, runtime_url)
+        _delete_connectors(rt.get("connectors", []), rt["database"], rt["schema"], conn)
+        if not runtime_is_url_managed(rt):
+            delete_runtime(rt["name"], rt["database"], rt["schema"], **conn)
+            delete_runtime_eai(
+                rt["name"], rt.get("network_rules", []),
+                database=rt["database"], schema=rt["schema"], **conn
+            )
+        return True
+    except Exception as e:
+        msg = f"Runtime {rt['name']} delete failed: {format_safe_exception(e)}"
+        print(f"[orchestrate] ERROR: {msg}")
+        errors.append(msg)
+        return False
+
+
 def apply_deployment_deletes(deleted_deps, conn, errors):
     for dep in deleted_deps:
-        for rt in dep.get("runtimes_to_delete", []):
-            try:
-                runtime_url = _runtime_url(rt, conn)
-                if runtime_url:
-                    with nifi_session(rt, runtime_url):
-                        remove_runtime_nifi(rt, runtime_url)
-                _delete_connectors(rt.get("connectors", []), rt["database"], rt["schema"], conn)
+        runtimes = dep.get("runtimes_to_delete", [])
+        torn_down = [teardown_runtime(rt, conn, errors) for rt in runtimes]
 
-                if not runtime_is_url_managed(rt):
-                    delete_runtime(rt["name"], rt["database"], rt["schema"], **conn)
-                    delete_runtime_eai(
-                        rt["name"], rt.get("network_rules", []),
-                        database=rt["database"], schema=rt["schema"], **conn
-                    )
-            except Exception as e:
-                msg = f"Runtime {rt['name']} delete failed: {format_safe_exception(e)}"
-                print(f"[orchestrate] ERROR: {msg}")
-                errors.append(msg)
-
-        som_rts = [rt for rt in dep.get("runtimes_to_delete", []) if not runtime_is_url_managed(rt)]
-        if som_rts:
-            delete_deployment(dep["name"], **conn)
-        else:
+        if deployment_is_url_managed({"runtimes": runtimes}):
             print(f"[orchestrate] Deployment {dep['name']} has only URL-managed runtimes — skipping deployment delete")
+        elif not all(torn_down):
+            msg = f"Deployment {dep['name']} not deleted: a runtime delete failed"
+            print(f"[orchestrate] ERROR: {msg}")
+            errors.append(msg)
+        else:
+            delete_deployment(dep["name"], **conn)
 
 
 def orchestrate(changes_path):
