@@ -133,6 +133,11 @@
           "description": "Parameter values to set on the flow's parameter context(s) after upload.",
           "additionalProperties": { "type": ["string", "null"] }
         },
+        "parameter_overrides": {
+          "type": "object",
+          "description": "Parameter values set in the flow's own parameter context, overriding values it inherits. Use null to clear a value.",
+          "additionalProperties": { "type": ["string", "null"] }
+        },
         "assets": {
           "type": "array",
           "description": "Files to download and bind to parameter context assets.",

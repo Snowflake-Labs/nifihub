@@ -124,6 +124,8 @@ jobs:
     if: needs.detect.outputs.has_flows == 'true'
     runs-on: ubuntu-latest
     strategy:
+      # Each flow is deployed and tested on its own; one failure does not cancel the others.
+      fail-fast: false
       max-parallel: 1
       matrix:
         item: ${{ fromJSON(needs.detect.outputs.items) }}
