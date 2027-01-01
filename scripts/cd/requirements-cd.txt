@@ -1,4 +1,4 @@
-nipyapi @ git+https://github.com/Chaffelson/nipyapi@feat/nifihub-gap-helpers
+nipyapi @ git+https://github.com/Chaffelson/nipyapi@891d84fb77bb0fd3fb89cb1c4793aca6c7ce81a8
 requests>=2.31.0
 pyyaml>=6.0
 jsonschema>=4.0
