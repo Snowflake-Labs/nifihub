@@ -61,7 +61,7 @@ runtimes:
   - name: MY_RUNTIME
     database: ""          # ignored in URL-managed mode — can be set to any value
     schema: ""            # ignored in URL-managed mode — can be set to any value
-    url: "https://..."    # NiFi base URL (without /nifi-api suffix)
+    url: "https://..."    # runtime base URL, its /nifi UI URL, or its /nifi-api URL
 
     # Optional: NiFi authentication (for OSS NiFi with username/password)
     # If omitted, NIFI_RUNTIME_PAT env var is used (Bearer token for Snowflake Openflow)

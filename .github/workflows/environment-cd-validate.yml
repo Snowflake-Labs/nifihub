@@ -8,12 +8,18 @@ permissions:
   contents: read
   pull-requests: write
 
+# A newer push to the PR supersedes a running validation; validation only reads.
+concurrency:
+  group: env-cd-validate-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 jobs:
   detect:
     runs-on: ubuntu-latest
     outputs:
-      environments: ${{ steps.diff.outputs.environments }}
+      environments: ${{ steps.diff.outputs.items }}
       has_changes: ${{ steps.diff.outputs.has_changes }}
+      base_sha: ${{ steps.diff.outputs.base_sha }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -21,25 +27,11 @@ jobs:
 
       - name: Detect changed environments
         id: diff
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          base_sha=${{ github.event.pull_request.base.sha }}
-          changed=$(git diff --name-only "$base_sha" HEAD -- 'environments/*/config.yaml' || true)
-          envs=()
-          for f in $changed; do
-            if [ ! -f "$f" ]; then
-              continue
-            fi
-            env_name=$(echo "$f" | cut -d'/' -f2)
-            envs+=("\"$env_name\"")
-          done
-          if [ ${#envs[@]} -eq 0 ]; then
-            echo "has_changes=false" >> "$GITHUB_OUTPUT"
-            echo "environments=[]" >> "$GITHUB_OUTPUT"
-          else
-            joined=$(IFS=,; echo "${envs[*]}")
-            echo "has_changes=true" >> "$GITHUB_OUTPUT"
-            echo "environments=[$joined]" >> "$GITHUB_OUTPUT"
-          fi
+          pip install pyyaml -q
+          python scripts/cd/detect_environments.py "$GITHUB_OUTPUT" --pr-base "$BASE_SHA"
 
   validate:
     needs: detect
@@ -48,8 +40,11 @@ jobs:
     strategy:
       max-parallel: 1
       matrix:
-        env_name: ${{ fromJSON(needs.detect.outputs.environments) }}
-    environment: ${{ matrix.env_name }}
+        item: ${{ fromJSON(needs.detect.outputs.environments) }}
+    environment: ${{ matrix.item.github_env }}
+    env:
+      CONFIG_ENV: ${{ matrix.item.config_env }}
+      BASE_SHA: ${{ needs.detect.outputs.base_sha }}
 
     steps:
       - uses: actions/checkout@v7
@@ -76,7 +71,7 @@ jobs:
           SNOWFLAKE_ROLE: ${{ vars.SNOWFLAKE_ROLE }}
         run: |
           python scripts/cd/validate_pr.py \
-            environments/${{ matrix.env_name }}/config.yaml \
+            "environments/$CONFIG_ENV/config.yaml" \
             environments/schema.json || echo "validate_failed=true" >> "$GITHUB_OUTPUT"
 
       - name: Query live environment state
@@ -87,16 +82,27 @@ jobs:
           SNOWFLAKE_PAT: ${{ secrets.SNOWFLAKE_PAT }}
           SNOWFLAKE_ROLE: ${{ vars.SNOWFLAKE_ROLE }}
           NIFI_RUNTIME_PAT: ${{ secrets.NIFI_RUNTIME_PAT }}
+          GH_SECRETS_JSON: ${{ toJSON(secrets) }}
+          GH_VARS_JSON: ${{ toJSON(vars) }}
         run: |
+          if [ -n "$BASE_SHA" ]; then
+            git show "$BASE_SHA:environments/$CONFIG_ENV/config.yaml" > /tmp/previous-config.yaml 2>/dev/null || true
+          fi
           cd scripts/cd
-          python describe_live_state.py ../../environments/${{ matrix.env_name }}/config.yaml > /tmp/live-state.json
+          if [ -s /tmp/previous-config.yaml ]; then
+            python describe_live_state.py "../../environments/$CONFIG_ENV/config.yaml" /tmp/previous-config.yaml > /tmp/live-state.json
+          else
+            python describe_live_state.py "../../environments/$CONFIG_ENV/config.yaml" > /tmp/live-state.json
+          fi
           echo "--- Live State ---"
           cat /tmp/live-state.json
 
       - name: Compute live diff
+        env:
+          GH_VARS_JSON: ${{ toJSON(vars) }}
         run: |
           cd scripts/cd
-          python diff_live.py /tmp/live-state.json ../../environments/${{ matrix.env_name }}/config.yaml > /tmp/change-plan.json
+          python diff_live.py /tmp/live-state.json "../../environments/$CONFIG_ENV/config.yaml" > /tmp/change-plan.json
           python format_change_plan.py /tmp/change-plan.json > /tmp/live-diff-comment.md
           echo "--- Change Plan ---"
           cat /tmp/change-plan.json
@@ -106,7 +112,7 @@ jobs:
         with:
           script: |
             const fs = require('fs');
-            const envName = `${{ matrix.env_name }}`;
+            const envName = process.env.CONFIG_ENV;
             const marker = `<!-- env-cd-validate:${envName} -->`;
 
             let validation = '';

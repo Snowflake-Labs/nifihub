@@ -18,30 +18,21 @@ import argparse
 import json
 import os
 import sys
-from collections import defaultdict
 
 from manage_deployment import (
-    create_deployment, alter_deployment, delete_deployment, describe_deployment, snow_sql
+    create_deployment, alter_deployment, delete_deployment, describe_deployment
 )
 from manage_eai import create_runtime_eai, delete_runtime_eai, eai_name_for_runtime, namespaced_nr_name
-from manage_eai import create_network_rule, alter_network_rule, drop_network_rule, drop_eai
+from manage_eai import create_network_rule, alter_network_rule, drop_network_rule
 from manage_runtime import (
-    create_runtime, alter_runtime, delete_runtime, describe_runtime,
+    create_runtime, alter_runtime, delete_runtime, describe_runtime, get_runtime_url,
     suspend_runtime, resume_runtime
 )
-from manage_parameters import resolve_value
-from setup_registry_client import setup as setup_registry, find_registry_client, delete_registry_client
-from manage_flows import reconcile_flows, delete_flows, find_flow_pg_by_name, configure_nifi, start_flow, stop_flow
-from manage_parameters import reconcile_flow_parameters, add_inherited_parameter_contexts, apply_parameter_overrides
-from manage_assets import reconcile_flow_assets
-from manage_controller_services import (
-    reconcile_controller_services, delete_controller_services,
-    reconcile_root_pg_controller_services, delete_root_pg_controller_services,
-)
-from manage_root_parameter_context import reconcile_root_parameter_context
-from manage_parameter_providers import reconcile_parameter_providers, delete_parameter_providers, fetch_auto_provisioned_provider
-from manage_service_bindings import reconcile_service_bindings
+from environment_config import deployment_is_url_managed, resolve_value, runtime_is_url_managed
+from manage_flows import nifi_session
+from nifi_runtime import apply_nifi, remove_runtime_nifi
 from safe_exceptions import format_safe_exception
+from snowflake_sql import col, conn_from_env, log_session_identity
 from manage_connectors import (
     create_connector, connector_exists, describe_connector,
     apply_connector_config, get_connector_config, put_connector_config,
@@ -51,127 +42,8 @@ from manage_connectors import (
 )
 
 
-def get_conn():
-    return {
-        "account_url": os.environ.get("SNOWFLAKE_ACCOUNT_URL", ""),
-        "pat": os.environ.get("SNOWFLAKE_PAT", ""),
-        "user": os.environ.get("SNOWFLAKE_USER", ""),
-        "role": os.environ.get("SNOWFLAKE_ROLE", "OPENFLOW_ADMIN"),
-    }
-
-
-def get_nifi_conn():
-    return {
-        "runtime_url": os.environ.get("NIFI_RUNTIME_URL", ""),
-        "nifi_pat": os.environ.get("NIFI_RUNTIME_PAT", ""),
-    }
-
-
-def _get_nifi_pat():
-    """Return NIFI_RUNTIME_PAT env var, or empty string if not set.
-    When nifi_auth is configured on a runtime (username/password mode), this
-    value is unused and it is safe for it to be absent.
-    """
-    return os.environ.get("NIFI_RUNTIME_PAT", "")
-
-
-def _get_nifi_auth(rt):
-    """Resolve and return the nifi_auth dict for a runtime, or None.
-
-    When nifi_auth is present, credentials are resolved from GH_SECRETS_JSON /
-    GH_VARS_JSON so that ${{ secrets.X }} / ${{ vars.X }} syntax works.
-    """
-    nifi_auth = rt.get("nifi_auth")
-    if not nifi_auth:
-        return None
-    return {
-        "type": nifi_auth["type"],
-        "username": resolve_value(nifi_auth["username"]),
-        "password": resolve_value(nifi_auth["password"]),
-        "verify_ssl": nifi_auth.get("verify_ssl", True),
-    }
-
-
-def deployment_exists(name, conn):
-    try:
-        desc = describe_deployment(name, **conn)
-        return desc is not None
-    except Exception:
-        return False
-
-
-def runtime_exists(name, database, schema, conn):
-    try:
-        desc = describe_runtime(name, database, schema, **conn)
-        return desc is not None
-    except Exception:
-        return False
-
-
-def get_runtime_url(database, schema, runtime_name, account_url="", **conn):
-    rows = snow_sql(
-        f"DESCRIBE OPENFLOW RUNTIME {database}.{schema}.{runtime_name}",
-        account_url=account_url, **conn
-    )
-    if not rows:
-        return ""
-    row = rows[0] if isinstance(rows, list) else rows
-    server_url = row.get("server_url") or row.get("SERVER_URL")
-    if server_url:
-        url = server_url.rstrip("/")
-        if url.endswith("/nifi"):
-            url = url[:-5] + "/nifi-api"
-        else:
-            url = url + "/nifi-api"
-        return url
-    key = row.get("key") or row.get("KEY")
-    if not key:
-        return ""
-    host = account_url.replace("https://", "").replace("http://", "").split(".snowflakecomputing.com")[0]
-    account_id = host.lower().replace("_", "-")
-    return f"https://of--{account_id}.snowflakecomputing.app/{key}/nifi-api"
-
-
-def _has_som_api(rt):
-    """Return True if this runtime is managed via SOM SQL API (no explicit url)."""
-    return not rt.get("url")
-
-
-
 def _runtime_url(rt, conn):
-    """Return the NiFi runtime URL from config if present, otherwise query via SQL."""
-    url = rt.get("url", "")
-    if url:
-        if not url.rstrip("/").endswith("/nifi-api"):
-            url = url.rstrip("/") + "/nifi-api"
-        return url
-    return get_runtime_url(rt["database"], rt["schema"], rt["name"], **conn)
-
-
-def _reconcile_controller_services(rt, runtime_url):
-    """Reconcile all desired controller services on the runtime."""
-    services = rt.get("controller_services", [])
-    if not services:
-        return
-    nifi_pat = _get_nifi_pat()
-    reconcile_controller_services(services, runtime_url, nifi_pat, nifi_auth=_get_nifi_auth(rt))
-
-
-def _delete_controller_services(services, runtime_url, nifi_auth=None):
-    """Delete controller services explicitly removed from config."""
-    if not services:
-        return
-    nifi_pat = _get_nifi_pat()
-    delete_controller_services(services, runtime_url, nifi_pat, nifi_auth=nifi_auth)
-
-
-def _reconcile_root_pg_controller_services(rt, runtime_url):
-    """Reconcile all desired root process group-scoped controller services."""
-    services = rt.get("root_pg_controller_services", [])
-    if not services:
-        return
-    nifi_pat = _get_nifi_pat()
-    reconcile_root_pg_controller_services(services, runtime_url, nifi_pat, nifi_auth=_get_nifi_auth(rt))
+    return get_runtime_url(rt["name"], rt.get("database"), rt.get("schema"), url=rt.get("url"), **conn)
 
 
 def _format_blocked_entries(entries):
@@ -187,194 +59,6 @@ def _format_blocked_entries(entries):
         messages = [str(message) for message in entry.get("messages", [])] or ["blocked"]
         parts.append(f"{' -> '.join(labels)}: {'; '.join(messages)}")
     return "; ".join(parts)
-
-
-def _reconcile_root_parameter_context(rt, runtime_url, provider_context_names):
-    spec = rt.get("root_parameter_context")
-    if not spec:
-        return
-    nifi_pat = _get_nifi_pat()
-    reconcile_root_parameter_context(
-        spec,
-        runtime_url,
-        nifi_pat,
-        nifi_auth=_get_nifi_auth(rt),
-        provider_context_names=provider_context_names,
-    )
-
-
-def _delete_root_pg_controller_services(services, runtime_url, nifi_auth=None):
-    """Delete root PG controller services explicitly removed from config."""
-    if not services:
-        return
-    nifi_pat = _get_nifi_pat()
-    delete_root_pg_controller_services(services, runtime_url, nifi_pat, nifi_auth=nifi_auth)
-
-
-def _reconcile_parameter_providers(rt, runtime_url):
-    """Reconcile all desired parameter providers on the runtime, plus the auto-provisioned one."""
-    providers = rt.get("parameter_providers", [])
-    nifi_pat = _get_nifi_pat()
-    nifi_auth = _get_nifi_auth(rt)
-    from manage_flows import configure_nifi
-    configure_nifi(runtime_url, pat=nifi_pat, nifi_auth=nifi_auth)
-    all_context_names = []
-    if providers:
-        names = reconcile_parameter_providers(providers, runtime_url, nifi_pat, nifi_auth=nifi_auth)
-        if names:
-            all_context_names.extend(names)
-    sensitive_pattern = rt.get("sensitive_param_pattern", ".*")
-    auto_names = fetch_auto_provisioned_provider(sensitive_pattern=sensitive_pattern)
-    if auto_names:
-        all_context_names.extend(auto_names)
-    return all_context_names
-
-
-def _delete_parameter_providers(providers, runtime_url, nifi_auth=None):
-    """Delete parameter providers explicitly removed from config."""
-    if not providers:
-        return
-    nifi_pat = _get_nifi_pat()
-    delete_parameter_providers(providers, runtime_url, nifi_pat, nifi_auth=nifi_auth)
-
-
-def _setup_flow_registries(rt, runtime_url):
-    """Provision all Flow Registry Clients declared on a runtime."""
-    nifi_pat = _get_nifi_pat()
-    nifi_auth = _get_nifi_auth(rt)
-    for rc in rt.get("flow_registries", []):
-        properties = {k: resolve_value(v) for k, v in rc.get("properties", {}).items()}
-        setup_registry(
-            rc["name"], properties, runtime_url, nifi_pat,
-            type_override=rc.get("type"),
-            nifi_auth=nifi_auth,
-        )
-
-
-def _delete_flow_registries(to_delete, runtime_url, rt):
-    """Delete Flow Registry Clients that were removed from config."""
-    if not to_delete:
-        return
-    nifi_pat = _get_nifi_pat()
-    nifi_auth = _get_nifi_auth(rt)
-    configure_nifi(runtime_url, pat=nifi_pat, nifi_auth=nifi_auth)
-    for rc in to_delete:
-        existing = find_registry_client(rc["name"])
-        if existing:
-            delete_registry_client(existing)
-        else:
-            print(f"[registry] '{rc['name']}' not found, skipping delete")
-
-
-def _default_registry(rt):
-    """Return the name of the first Flow Registry Client, or None."""
-    registries = rt.get("flow_registries", [])
-    return registries[0]["name"] if registries else None
-
-
-def _reconcile_flows(rt, runtime_url, provider_context_names=None):
-    """Checkout all flows, apply parameters, and start flows that have start:true."""
-    flows = rt.get("flows", [])
-    if not flows:
-        return
-    nifi_pat = _get_nifi_pat()
-    nifi_auth = _get_nifi_auth(rt)
-    default_reg = _default_registry(rt)
-    groups = defaultdict(list)
-    for f in flows:
-        groups[f.get("registry", default_reg)].append(f)
-    for registry_name, group in groups.items():
-        reconcile_flows(group, registry_name, runtime_url, nifi_pat, nifi_auth=nifi_auth)
-
-    if provider_context_names:
-        import re
-        configure_nifi(runtime_url, pat=nifi_pat, nifi_auth=nifi_auth)
-        for flow_spec in flows:
-            pattern = flow_spec.get("provided_parameter_contexts")
-            if not pattern:
-                continue
-            pg = find_flow_pg_by_name(flow_spec["name"])
-            if pg:
-                filtered = [n for n in provider_context_names if re.fullmatch(pattern, n)]
-                if filtered:
-                    add_inherited_parameter_contexts(pg.id, filtered, pg_name=flow_spec["name"])
-            else:
-                print(f"[params] PG '{flow_spec['name']}' not found — skipping inheritance")
-
-    flows_with_assets = [f for f in flows if f.get("assets")]
-    if flows_with_assets:
-        configure_nifi(runtime_url, pat=nifi_pat, nifi_auth=nifi_auth)
-        for flow_spec in flows_with_assets:
-            pg = find_flow_pg_by_name(flow_spec["name"])
-            if pg:
-                reconcile_flow_assets(pg.id, flow_spec["assets"], pg_name=flow_spec["name"])
-            else:
-                print(f"[assets] PG '{flow_spec['name']}' not found — skipping assets")
-
-    flows_with_params = [f for f in flows if f.get("parameters")]
-    if flows_with_params:
-        configure_nifi(runtime_url, pat=nifi_pat, nifi_auth=nifi_auth)
-        for flow_spec in flows_with_params:
-            pg = find_flow_pg_by_name(flow_spec["name"])
-            if pg:
-                reconcile_flow_parameters(pg.id, flow_spec["parameters"], pg_name=flow_spec["name"])
-            else:
-                print(f"[params] PG '{flow_spec['name']}' not found — skipping parameters")
-
-    flows_with_overrides = [f for f in flows if f.get("parameter_overrides")]
-    if flows_with_overrides:
-        configure_nifi(runtime_url, pat=nifi_pat, nifi_auth=nifi_auth)
-        for flow_spec in flows_with_overrides:
-            pg = find_flow_pg_by_name(flow_spec["name"])
-            if pg:
-                apply_parameter_overrides(pg.id, flow_spec["parameter_overrides"], pg_name=flow_spec["name"])
-            else:
-                print(f"[params] PG '{flow_spec['name']}' not found — skipping overrides")
-
-    flows_with_bindings = [f for f in flows if f.get("service_bindings")]
-    if flows_with_bindings:
-        configure_nifi(runtime_url, pat=nifi_pat, nifi_auth=nifi_auth)
-        for flow_spec in flows_with_bindings:
-            reconcile_service_bindings(
-                flow_spec,
-                rt.get("root_pg_controller_services", []),
-                runtime_url,
-                nifi_pat,
-                nifi_auth=nifi_auth,
-            )
-
-    flows_to_start = [f for f in flows if f.get("start")]
-    if flows_to_start:
-        configure_nifi(runtime_url, pat=nifi_pat, nifi_auth=nifi_auth)
-        for flow_spec in flows_to_start:
-            pg = find_flow_pg_by_name(flow_spec["name"])
-            if pg:
-                start_flow(pg.id, flow_spec["name"])
-            else:
-                print(f"[flow] PG '{flow_spec['name']}' not found — skipping start")
-
-    flows_to_stop = [f for f in flows if "start" in f and not f["start"]]
-    if flows_to_stop:
-        configure_nifi(runtime_url, pat=nifi_pat, nifi_auth=nifi_auth)
-        for flow_spec in flows_to_stop:
-            pg = find_flow_pg_by_name(flow_spec["name"])
-            if pg:
-                stop_flow(pg.id, flow_spec["name"])
-            else:
-                print(f"[flow] PG '{flow_spec['name']}' not found — skipping stop")
-
-
-def _delete_flows(flows, rt, runtime_url):
-    """Delete process groups for flows explicitly removed from config."""
-    if not flows:
-        return
-    nifi_pat = _get_nifi_pat()
-    default_reg = _default_registry(rt)
-    groups = defaultdict(list)
-    for f in flows:
-        groups[f.get("registry", default_reg)].append(f)
-    for registry_name, group in groups.items():
-        delete_flows(group, registry_name, runtime_url, nifi_pat, nifi_auth=_get_nifi_auth(rt))
 
 
 def _reconcile_connectors(rt, conn):
@@ -400,7 +84,7 @@ def _reconcile_connectors(rt, conn):
             wait_for_connector(name, database, schema, "STOPPED", **conn)
         else:
             desc = describe_connector(name, database, schema, **conn)
-            status = (desc.get("status") or desc.get("STATUS")) if desc else None
+            status = col(desc, "status")
             if status in ("STARTING", "CREATING", "STOPPING"):
                 print(f"[connector] {name} is in {status} state — skipping reconciliation")
                 continue
@@ -457,7 +141,7 @@ def _delete_connectors(connectors, database, schema, conn):
 def apply_deployment_creates(created_deps, conn, errors):
     for dep in created_deps:
         runtimes = dep.get("runtimes_to_create", [])
-        som_needed = any(_has_som_api(rt) for rt in runtimes)
+        som_needed = any(not runtime_is_url_managed(rt) for rt in runtimes)
         if som_needed:
             create_deployment(
                 dep["name"], dep.get("deployment_type", "SNOWFLAKE"),
@@ -480,7 +164,7 @@ def apply_runtime_create(deployment_name, rt, conn):
     database = rt["database"]
     schema = rt["schema"]
 
-    if _has_som_api(rt):
+    if not runtime_is_url_managed(rt):
         eai = create_runtime_eai(
             rt["name"], rt.get("network_rules", []),
             database, schema, execute_as_role=rt.get("execute_as_role"), **conn
@@ -498,7 +182,7 @@ def apply_runtime_create(deployment_name, rt, conn):
         print(f"[orchestrate] Runtime {rt['name']} has explicit URL — skipping SOM API create")
 
     if rt.get("suspend"):
-        if _has_som_api(rt):
+        if not runtime_is_url_managed(rt):
             suspend_runtime(rt["name"], database, schema, **conn)
         print(f"[orchestrate] Runtime {rt['name']} has suspend=true — skipping NiFi reconciliation")
         return
@@ -512,12 +196,8 @@ def apply_runtime_create(deployment_name, rt, conn):
         print(f"[orchestrate] No runtime URL for {rt['name']} — skipping registry and flow setup")
         return
 
-    _setup_flow_registries(rt, runtime_url)
-    _reconcile_controller_services(rt, runtime_url)
-    pp_context_names = _reconcile_parameter_providers(rt, runtime_url)
-    _reconcile_root_parameter_context(rt, runtime_url, pp_context_names)
-    _reconcile_root_pg_controller_services(rt, runtime_url)
-    _reconcile_flows(rt, runtime_url, provider_context_names=pp_context_names)
+    with nifi_session(rt, runtime_url):
+        apply_nifi(rt, runtime_url)
     _reconcile_connectors(rt, conn)
 
 
@@ -527,10 +207,10 @@ def apply_deployment_modifications(modified_deps, conn, errors):
         all_rts = (rtc.get("created", [])
                    + [m["new"] for m in rtc.get("modified", [])]
                    + rtc.get("deleted", []))
-        som_needed = any(_has_som_api(rt) for rt in all_rts)
+        som_needed = any(not runtime_is_url_managed(rt) for rt in all_rts)
 
-        if som_needed and not deployment_exists(dep["name"], conn):
-            print(f"[orchestrate] Deployment {dep['name']} not found — falling back to CREATE")
+        if som_needed and describe_deployment(dep["name"], **conn) is None:
+            print(f"[orchestrate] Deployment {dep['name']} not found for role {conn['role']} — falling back to CREATE")
             all_create = rtc.get("created", []) + [m["new"] for m in rtc.get("modified", [])]
             fallback = {**dep, "runtimes_to_create": all_create}
             apply_deployment_creates([fallback], conn, errors)
@@ -551,13 +231,14 @@ def apply_deployment_modifications(modified_deps, conn, errors):
             rt_new = mod["new"]
             rt_old = mod.get("old", rt_new)
             try:
-                if _has_som_api(rt_new):
+                if not runtime_is_url_managed(rt_new):
                     exists = (
-                        runtime_exists(rt_old["name"], rt_old["database"], rt_old["schema"], conn)
-                        or runtime_exists(rt_new["name"], rt_new["database"], rt_new["schema"], conn)
+                        describe_runtime(rt_old["name"], rt_old["database"], rt_old["schema"], **conn) is not None
+                        or describe_runtime(rt_new["name"], rt_new["database"], rt_new["schema"], **conn) is not None
                     )
                     if not exists:
-                        print(f"[orchestrate] Runtime {rt_new['name']} not found — falling back to CREATE")
+                        print(f"[orchestrate] Runtime {rt_new['name']} not found for role {conn['role']} "
+                              "— falling back to CREATE")
                         apply_runtime_create(dep["name"], rt_new, conn)
                         continue
                 apply_runtime_modification(mod, conn)
@@ -567,37 +248,14 @@ def apply_deployment_modifications(modified_deps, conn, errors):
                 errors.append(msg)
 
         for rt in rtc.get("deleted", []):
-            try:
-                if _has_som_api(rt):
-                    if not runtime_exists(rt["name"], rt["database"], rt["schema"], conn):
-                        print(f"[orchestrate] Runtime {rt['name']} not found — skipping delete")
-                        continue
-                else:
-                    print(f"[orchestrate] Runtime {rt['name']} has explicit URL — skipping SOM API delete (NiFi cleanup only)")
-                _delete_connectors(rt.get("connectors", []), rt["database"], rt["schema"], conn)
-                runtime_url = _runtime_url(rt, conn)
-                if runtime_url:
-                    _delete_flows(rt.get("flows", []), rt, runtime_url)
-                    _delete_parameter_providers(rt.get("parameter_providers", []), runtime_url, nifi_auth=_get_nifi_auth(rt))
-                    _delete_controller_services(rt.get("controller_services", []), runtime_url, nifi_auth=_get_nifi_auth(rt))
-                    _delete_root_pg_controller_services(rt.get("root_pg_controller_services", []), runtime_url, nifi_auth=_get_nifi_auth(rt))
-                if _has_som_api(rt):
-                    delete_runtime(rt["name"], rt["database"], rt["schema"], **conn)
-                    delete_runtime_eai(
-                        rt["name"], rt.get("network_rules", []),
-                        database=rt["database"], schema=rt["schema"], **conn
-                    )
-            except Exception as e:
-                msg = f"Runtime {rt['name']} delete failed: {format_safe_exception(e)}"
-                print(f"[orchestrate] ERROR: {msg}")
-                errors.append(msg)
+            teardown_runtime(rt, conn, errors)
 
 
 def apply_runtime_modification(mod, conn):
     rt = mod["new"]
     database = rt["database"]
     schema = rt["schema"]
-    som = _has_som_api(rt)
+    som = not runtime_is_url_managed(rt)
     suspend_change = None
 
     if som:
@@ -661,33 +319,16 @@ def apply_runtime_modification(mod, conn):
             f"'{rt['name']}': {_format_blocked_entries(blocked_root_parameter_context)}"
         )
 
-    _setup_flow_registries(rt, runtime_url)
-    _reconcile_controller_services(rt, runtime_url)
-    pp_context_names = _reconcile_parameter_providers(rt, runtime_url)
-    _reconcile_root_parameter_context(rt, runtime_url, pp_context_names)
-    _reconcile_root_pg_controller_services(rt, runtime_url)
-    _reconcile_flows(rt, runtime_url, provider_context_names=pp_context_names)
+    removed = {
+        "flows": mod.get("flow_changes", {}).get("deleted"),
+        "parameter_providers": mod.get("parameter_provider_changes", {}).get("deleted"),
+        "controller_services": mod.get("controller_service_changes", {}).get("deleted"),
+        "root_pg_controller_services": mod.get("root_pg_controller_service_changes", {}).get("deleted"),
+        "flow_registries": mod.get("flow_registry_changes", {}).get("deleted"),
+    }
+    with nifi_session(rt, runtime_url):
+        apply_nifi(rt, runtime_url, removed)
     _reconcile_connectors(rt, conn)
-
-    flow_changes = mod.get("flow_changes", {})
-    if flow_changes.get("deleted"):
-        _delete_flows(flow_changes["deleted"], rt, runtime_url)
-
-    pp_changes = mod.get("parameter_provider_changes", {})
-    if pp_changes.get("deleted"):
-        _delete_parameter_providers(pp_changes["deleted"], runtime_url, nifi_auth=_get_nifi_auth(rt))
-
-    cs_changes = mod.get("controller_service_changes", {})
-    if cs_changes.get("deleted"):
-        _delete_controller_services(cs_changes["deleted"], runtime_url, nifi_auth=_get_nifi_auth(rt))
-
-    root_pg_cs_changes = mod.get("root_pg_controller_service_changes", {})
-    if root_pg_cs_changes.get("deleted"):
-        _delete_root_pg_controller_services(root_pg_cs_changes["deleted"], runtime_url, nifi_auth=_get_nifi_auth(rt))
-
-    reg_changes = mod.get("flow_registry_changes", {})
-    if reg_changes.get("deleted"):
-        _delete_flow_registries(reg_changes["deleted"], runtime_url, rt)
 
     connector_changes = mod.get("connector_changes", {})
     if connector_changes.get("deleted"):
@@ -697,41 +338,63 @@ def apply_runtime_modification(mod, conn):
         suspend_runtime(rt["name"], database, schema, **conn)
 
 
+def teardown_runtime(rt, conn, errors):
+    """Delete one runtime: NiFi state, connectors, the runtime, then its EAI.
+
+    Returns True when the runtime is gone (or was never there).
+    """
+    try:
+        if not runtime_is_url_managed(rt):
+            if describe_runtime(rt["name"], rt["database"], rt["schema"], **conn) is None:
+                print(f"[orchestrate] Runtime {rt['name']} not found for role {conn['role']} — skipping delete")
+                return True
+        else:
+            print(f"[orchestrate] Runtime {rt['name']} has explicit URL — skipping SOM API delete (NiFi cleanup only)")
+        runtime_url = _runtime_url(rt, conn)
+        if runtime_url:
+            with nifi_session(rt, runtime_url):
+                remove_runtime_nifi(rt, runtime_url)
+        _delete_connectors(rt.get("connectors", []), rt["database"], rt["schema"], conn)
+        if not runtime_is_url_managed(rt):
+            delete_runtime(rt["name"], rt["database"], rt["schema"], **conn)
+            delete_runtime_eai(
+                rt["name"], rt.get("network_rules", []),
+                database=rt["database"], schema=rt["schema"], **conn
+            )
+        return True
+    except Exception as e:
+        msg = f"Runtime {rt['name']} delete failed: {format_safe_exception(e)}"
+        print(f"[orchestrate] ERROR: {msg}")
+        errors.append(msg)
+        return False
+
+
 def apply_deployment_deletes(deleted_deps, conn, errors):
     for dep in deleted_deps:
-        for rt in dep.get("runtimes_to_delete", []):
-            try:
-                runtime_url = _runtime_url(rt, conn)
-                if runtime_url:
-                    _delete_flows(rt.get("flows", []), rt, runtime_url)
-                    _delete_parameter_providers(rt.get("parameter_providers", []), runtime_url, nifi_auth=_get_nifi_auth(rt))
-                    _delete_controller_services(rt.get("controller_services", []), runtime_url, nifi_auth=_get_nifi_auth(rt))
-                    _delete_root_pg_controller_services(rt.get("root_pg_controller_services", []), runtime_url, nifi_auth=_get_nifi_auth(rt))
-                _delete_connectors(rt.get("connectors", []), rt["database"], rt["schema"], conn)
+        runtimes = dep.get("runtimes_to_delete", [])
+        torn_down = [teardown_runtime(rt, conn, errors) for rt in runtimes]
 
-                if _has_som_api(rt):
-                    delete_runtime(rt["name"], rt["database"], rt["schema"], **conn)
-                    delete_runtime_eai(
-                        rt["name"], rt.get("network_rules", []),
-                        database=rt["database"], schema=rt["schema"], **conn
-                    )
+        if deployment_is_url_managed({"runtimes": runtimes}):
+            print(f"[orchestrate] Deployment {dep['name']} has only URL-managed runtimes — skipping deployment delete")
+        elif not all(torn_down):
+            msg = f"Deployment {dep['name']} not deleted: a runtime delete failed"
+            print(f"[orchestrate] ERROR: {msg}")
+            errors.append(msg)
+        else:
+            try:
+                delete_deployment(dep["name"], **conn)
             except Exception as e:
-                msg = f"Runtime {rt['name']} delete failed: {format_safe_exception(e)}"
+                msg = f"Deployment {dep['name']} delete failed: {format_safe_exception(e)}"
                 print(f"[orchestrate] ERROR: {msg}")
                 errors.append(msg)
 
-        som_rts = [rt for rt in dep.get("runtimes_to_delete", []) if _has_som_api(rt)]
-        if som_rts:
-            delete_deployment(dep["name"], **conn)
-        else:
-            print(f"[orchestrate] Deployment {dep['name']} has only URL-managed runtimes — skipping deployment delete")
 
-
-def orchestrate(changes_path, config_path):
+def orchestrate(changes_path):
     with open(changes_path) as f:
         changes = json.load(f)
 
-    conn = get_conn()
+    conn = conn_from_env(required=False)
+    log_session_identity(**conn)
     deployments = changes.get("deployments", {})
     errors = []
 
@@ -750,11 +413,10 @@ def orchestrate(changes_path, config_path):
 
 def main():
     parser = argparse.ArgumentParser(description="Orchestrate environment changes")
-    parser.add_argument("changes", help="Path to changes JSON from diff_environments.py")
-    parser.add_argument("config", help="Path to current config.yaml")
+    parser.add_argument("changes", help="Path to changes JSON from translate_live_diff.py")
     args = parser.parse_args()
 
-    orchestrate(args.changes, args.config)
+    orchestrate(args.changes)
 
 
 if __name__ == "__main__":

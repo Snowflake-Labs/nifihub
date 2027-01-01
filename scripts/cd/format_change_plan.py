@@ -18,6 +18,9 @@ import json
 import sys
 from html import escape as _html_escape
 
+from environment_config import is_secret_ref
+from diff_live import _nifi_diff_has_changes
+
 
 def _md_text(value):
     text = "—" if value is None else str(value)
@@ -30,7 +33,7 @@ def _md_code(value):
 
 
 def _render_desired_parameter_value(value):
-    if isinstance(value, str) and value.startswith("${{"):
+    if is_secret_ref(value):
         return "(secret)"
     return _md_code(value if value not in (None, "") else "—")
 
@@ -224,11 +227,7 @@ def format_nifi_section(nifi_diff, summary_only=False):
     binding_diff = nifi_diff.get("service_bindings", {})
     root_parameter_context_diff = nifi_diff.get("root_parameter_context", {})
 
-    has_nifi_changes = any(
-        d.get("created") or d.get("modified") or d.get("deleted") or d.get("health") or d.get("blocked")
-        for d in [cs_diff, rpcs_diff, pp_diff, reg_diff, flow_diff, binding_diff, root_parameter_context_diff]
-    ) or any(p.get("changes") for p in param_diffs.values())
-    has_nifi_changes = has_nifi_changes or bool(root_parameter_context_diff.get("inheritance", {}).get("missing")) or bool(root_parameter_context_diff.get("parameters", {}).get("changes"))
+    has_nifi_changes = _nifi_diff_has_changes(nifi_diff)
 
     if summary_only and not has_nifi_changes:
         cs_count = len(cs_diff.get("unchanged", []))
@@ -437,7 +436,10 @@ def format_change_plan(diff_result):
 
     for dep in deployments.get("to_delete", []):
         lines.append(f"### Deployment: `{dep['name']}` :wastebasket:")
-        lines.append(f"Exists in environment but **not in YAML** — will be deleted\n")
+        lines.append("Removed from YAML — will be **deleted** with its runtimes\n")
+        for rt in dep.get("runtimes_to_delete", []):
+            lines.append(f"- `{rt['name']}` :wastebasket:")
+        lines.append("")
 
     lines.append("---")
     if has_any_changes:

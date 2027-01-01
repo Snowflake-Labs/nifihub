@@ -113,11 +113,7 @@ def nifi_runtime():
         pytest.skip("No runtime URL/PAT — skipping runtime tests")
     if nipyapi is None:
         pytest.skip("nipyapi not available")
-    api_url = url.rstrip("/")
-    if not api_url.endswith("/nifi-api"):
-        api_url += "/nifi-api"
-    nipyapi.config.nifi_config.host = api_url
-    nipyapi.security.set_service_auth_token(service="nifi", token=pat)
+    nipyapi.profiles.switch({"nifi_url": url, "nifi_bearer_token": pat})
     return nipyapi
 
 
@@ -131,8 +127,7 @@ def deployed_pg_id(nifi_runtime):
 
 @pytest.fixture(scope="module")
 def running_flow(nifi_runtime, deployed_pg_id):
-    status = nifi_runtime.nifi.FlowApi().get_process_group_status(deployed_pg_id)
-    snapshot = status.process_group_status.aggregate_snapshot
+    snapshot = nifi_runtime.canvas.get_process_group(deployed_pg_id, "id").status.aggregate_snapshot
     if snapshot.active_thread_count > 0:
         return deployed_pg_id
     nifi_runtime.canvas.schedule_process_group(deployed_pg_id, True)
@@ -142,27 +137,19 @@ def running_flow(nifi_runtime, deployed_pg_id):
 
 class TestRuntimeExecution:
     def test_flow_is_running(self, nifi_runtime, running_flow):
-        status = nifi_runtime.nifi.FlowApi().get_process_group_status(running_flow)
-        snapshot = status.process_group_status.aggregate_snapshot
+        snapshot = nifi_runtime.canvas.get_process_group(running_flow, "id").status.aggregate_snapshot
         assert snapshot.active_thread_count >= 0
 
     def test_no_error_bulletins(self, nifi_runtime, running_flow):
-        board = nifi_runtime.nifi.FlowApi().get_bulletin_board(group_id=running_flow)
-        bulletins = board.bulletin_board.bulletins or []
-        error_bulletins = [
-            b for b in bulletins
-            if b.bulletin and b.bulletin.level == "ERROR"
-        ]
+        bulletins = nifi_runtime.bulletins.get_bulletin_board(pg_id=running_flow)
+        error_bulletins = [b for b in bulletins if b.level == "ERROR"]
         assert len(error_bulletins) == 0, (
             f"Flow produced {len(error_bulletins)} error(s): " +
-            "; ".join(
-                f"{b.bulletin.source_name}: {b.bulletin.message}"
-                for b in error_bulletins[:5]
-            )
+            "; ".join(f"{b.source_name}: {b.message}" for b in error_bulletins[:5])
         )
 
     def test_logattribute_receives_data(self, nifi_runtime, running_flow):
-        flow = nifi_runtime.nifi.FlowApi().get_flow(running_flow)
+        flow = nifi_runtime.canvas.get_flow(running_flow)
         processors = flow.process_group_flow.flow.processors or []
         log_procs = [
             p for p in processors
@@ -176,25 +163,11 @@ class TestRuntimeExecution:
             )
 
     def test_no_processors_stopped(self, nifi_runtime, running_flow):
-        flow = nifi_runtime.nifi.FlowApi().get_flow(running_flow)
-        processors = flow.process_group_flow.flow.processors or []
-        stopped = [
-            p for p in processors
-            if p.status.run_status == "Stopped"
-        ]
-        assert len(stopped) == 0, (
-            f"{len(stopped)} processor(s) are stopped: " +
-            ", ".join(p.component.name for p in stopped)
-        )
+        processors = nifi_runtime.ci.get_status(running_flow, include_components=True)["processors"]
+        stopped = [p["name"] for p in processors if p["status"] == "Stopped"]
+        assert not stopped, f"{len(stopped)} processor(s) are stopped: " + ", ".join(stopped)
 
     def test_no_invalid_processors(self, nifi_runtime, running_flow):
-        flow = nifi_runtime.nifi.FlowApi().get_flow(running_flow)
-        processors = flow.process_group_flow.flow.processors or []
-        invalid = [
-            p for p in processors
-            if p.status.run_status == "Invalid"
-        ]
-        assert len(invalid) == 0, (
-            f"{len(invalid)} processor(s) are invalid: " +
-            ", ".join(p.component.name for p in invalid)
-        )
+        processors = nifi_runtime.ci.get_status(running_flow, include_components=True)["processors"]
+        invalid = [p["name"] for p in processors if p["status"] == "Invalid"]
+        assert not invalid, f"{len(invalid)} processor(s) are invalid: " + ", ".join(invalid)

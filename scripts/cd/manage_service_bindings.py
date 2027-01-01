@@ -14,263 +14,100 @@
 # limitations under the License.
 
 #!/usr/bin/env python3
-
-import re
-import time
 from collections import defaultdict
 
 import nipyapi
 
-from manage_controller_services import list_root_pg_controller_services
-from manage_flows import configure_nifi, list_process_groups, start_flow
+from environment_config import duplicate_names
+from manage_flows import find_flow_pg_by_name
 from safe_exceptions import format_safe_exception
 
 
-_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
 _ABSENT = object()
 
 
-def _get(obj, *names, default=None):
-    for name in names:
-        if obj is None:
-            return default
-        if isinstance(obj, dict) and name in obj:
-            return obj[name]
-        if hasattr(obj, name):
-            return getattr(obj, name)
-    return default
+def _processor_update(entity, properties):
+    return nipyapi.canvas.update_processor(entity, update=nipyapi.nifi.ProcessorConfigDTO(properties=properties))
 
 
-def _component(entity):
-    return _get(entity, "component")
+def _service_update(entity, properties):
+    return nipyapi.canvas.update_controller(entity, nipyapi.nifi.ControllerServiceDTO(properties=properties))
 
 
-def _entity_id(entity):
-    component = _component(entity)
-    return _get(entity, "id") or _get(component, "id")
+# How each kind of binding target is read, written and scheduled. "state" is the
+# scheduled state, which is what can be restored: a processor's run status can
+# also read Invalid or Validating, and a service may be mid-transition.
+_KINDS = {
+    "processor": {
+        "get": lambda target_id: nipyapi.canvas.get_processor(target_id, "id"),
+        "properties": lambda e: e.component.config.properties or {},
+        "descriptors": lambda e: e.component.config.descriptors or {},
+        "update": _processor_update,
+        "schedule": lambda e, state: nipyapi.canvas.schedule_processor(e, state, refresh=True),
+        "state": lambda e: e.component.state or "STOPPED",
+        "idle": "STOPPED",
+    },
+    "controller_service": {
+        "get": lambda target_id: nipyapi.canvas.get_controller(target_id, "id"),
+        "properties": lambda e: e.component.properties or {},
+        "descriptors": lambda e: e.component.descriptors or {},
+        "update": _service_update,
+        "schedule": lambda e, state: nipyapi.canvas.schedule_controller(e, state, refresh=True),
+        "state": lambda e: {"ENABLING": "ENABLED", "DISABLING": "DISABLED"}.get(
+            e.component.state, e.component.state or "DISABLED"),
+        "idle": "DISABLED",
+    },
+}
 
 
-def _component_name(entity):
-    return _get(_component(entity), "name", default="")
-
-
-def _component_parent_group_id(entity):
-    return _get(_component(entity), "parent_group_id", "parentGroupId")
-
-
-def _component_type(entity):
-    return _get(_component(entity), "type", default="")
-
-
-def _component_state(entity):
-    component = _component(entity)
-    return _get(component, "state", default="")
-
-
-def _processor_run_status(entity):
-    status = _get(entity, "status")
-    return _get(status, "run_status", "runStatus", default="") or _component_state(entity)
-
-
-def _processor_properties(entity):
-    config = _get(_component(entity), "config")
-    return dict(_get(config, "properties", default={}) or {})
-
-
-def _processor_descriptors(entity):
-    config = _get(_component(entity), "config")
-    return dict(_get(config, "descriptors", default={}) or {})
-
-
-def _controller_service_properties(entity):
-    return dict(_get(_component(entity), "properties", default={}) or {})
-
-
-def _controller_service_descriptors(entity):
-    return dict(_get(_component(entity), "descriptors", default={}) or {})
-
-
-def _validation_status(entity):
-    component = _component(entity)
-    return _get(component, "validation_status", "validationStatus", default="")
-
-
-def _validation_errors(entity):
-    component = _component(entity)
-    errors = _get(component, "validation_errors", "validationErrors", default=None)
-    return list(errors or [])
-
-
-def _descriptor_identifies_controller_service(descriptor):
-    return _get(descriptor, "identifies_controller_service", "identifiesControllerService", default="")
-
-
-def _descriptor_sensitive(descriptor):
-    return bool(_get(descriptor, "sensitive", default=False))
-
-
-def _descriptor_required(descriptor):
-    return bool(_get(descriptor, "required", default=False))
-
-
-def _descriptor_dynamic(descriptor):
-    return bool(_get(descriptor, "dynamic", default=False))
-
-
-def _build_model(name, **kwargs):
-    model = getattr(nipyapi.nifi, name)
-    return model(**kwargs)
-
-
-def _build_run_status_entity(entity, state, preferred_names):
-    for name in preferred_names:
-        model = getattr(nipyapi.nifi, name, None)
-        if model is not None:
-            return model(revision=_get(entity, "revision"), state=state)
-    raise AttributeError(f"No supported run-status entity found for {preferred_names}")
-
-
-def _select_api_method(api, candidate_names, api_name):
-    for candidate_name in candidate_names:
-        method = getattr(api, candidate_name, None)
-        if callable(method):
-            return method, candidate_name
-    names = ", ".join(candidate_names)
-    raise AttributeError(f"{api_name} does not provide a supported method ({names})")
-
-
-def _controller_service_target_summary(candidate):
+def _summary(candidate):
     return f"{candidate['kind']} '{candidate['name']}' in {candidate['process_group_path']}"
 
 
-def _quiesce_flow(pg_id, flow_name):
-    print(f"[bindings] Quiescing flow '{flow_name}' before applying service binding drift")
-    nipyapi.canvas.schedule_process_group(pg_id, False)
-    deadline = time.time() + 30
-    while True:
-        pg = nipyapi.nifi.ProcessGroupsApi().get_process_group(id=pg_id)
-        running_count = int(_get(pg, "running_count", "runningCount", default=0) or 0)
-        if running_count == 0:
-            return pg
-        if time.time() >= deadline:
-            raise RuntimeError(f"Flow '{flow_name}' did not quiesce within 30s")
-        time.sleep(1)
+def _fetch(candidate):
+    return _KINDS[candidate["kind"]]["get"](candidate["id"])
 
 
-def _property_value_repr(value):
-    if value is None:
-        return "<unset>"
-    if _UUID_RE.match(str(value)):
-        return "<controller-service-uuid>"
-    return str(value)
+def _set_state(candidate, state):
+    """Move the target to state; nipyapi skips a no-op, waits, and raises if it does not get there."""
+    try:
+        _KINDS[candidate["kind"]]["schedule"](_fetch(candidate), state)
+    except Exception as exc:
+        raise RuntimeError(f"{_summary(candidate)} did not reach state {state}: {format_safe_exception(exc)}") from None
+    return _fetch(candidate)
 
 
-def _validation_is_valid(entity):
-    status = str(_validation_status(entity) or "").upper()
-    return status == "VALID"
-
-
-def _await_validation(candidate, timeout=30, interval=1):
-    deadline = time.time() + timeout
-    while True:
-        entity = _fetch_target_entity(candidate)
-        status = str(_validation_status(entity) or "").upper()
-        if status == "VALID":
-            return entity
-        if status == "INVALID":
-            return entity
-        if time.time() >= deadline:
-            raise RuntimeError(
-                f"{_controller_service_target_summary(candidate)} did not reach VALID within {timeout}s "
-                f"(last status: {status or 'PENDING'})"
-            )
-        time.sleep(interval)
-
-
-def _is_processor_running(entity):
-    return str(_processor_run_status(entity) or "").upper() == "RUNNING"
-
-
-def _is_controller_service_enabled(entity):
-    return str(_component_state(entity) or "").upper() == "ENABLED"
-
-
-def _target_operational_state(candidate, entity):
-    if candidate["kind"] == "processor":
-        return str(_processor_run_status(entity) or "").upper() or "STOPPED"
-    return str(_component_state(entity) or "").upper() or "DISABLED"
-
-
-def _flow_is_running(pg):
-    running_count = int(_get(pg, "running_count", "runningCount", default=0) or 0)
-    stopped_count = int(_get(pg, "stopped_count", "stoppedCount", default=0) or 0)
-    return running_count > 0 and stopped_count == 0
-
-
-def _build_process_group_path_resolver(flow_pg_id, flow_name):
-    api = nipyapi.nifi.ProcessGroupsApi()
-    cache = {flow_pg_id: flow_name}
-
-    def resolve(group_id):
-        if not group_id:
-            return flow_name
-        if group_id in cache:
-            return cache[group_id]
-        pg = api.get_process_group(id=group_id)
-        parent_group_id = _get(_component(pg), "parent_group_id", "parentGroupId")
-        name = _get(_component(pg), "name", default=group_id)
-        if parent_group_id == flow_pg_id:
-            path = f"{flow_name}/{name}"
-        else:
-            path = f"{resolve(parent_group_id)}/{name}"
-        cache[group_id] = path
-        return path
-
-    return resolve
+def _write(candidate, properties):
+    """Idle the target, then write properties to it."""
+    entity = _set_state(candidate, _KINDS[candidate["kind"]]["idle"])
+    _KINDS[candidate["kind"]]["update"](entity, properties)
+    return _fetch(candidate)
 
 
 def discover_service_binding_targets(flow_pg_id, flow_name):
-    processors_api = nipyapi.nifi.ProcessGroupsApi()
-    flow_api = nipyapi.nifi.FlowApi()
-    resolve_path = _build_process_group_path_resolver(flow_pg_id, flow_name)
+    """Every processor and controller service in the flow, with its process group path."""
+    paths = {flow_pg_id: flow_name}
 
-    processors = processors_api.get_processors(id=flow_pg_id, include_descendant_groups=True)
-    controller_services = flow_api.get_controller_services_from_group(
-        id=flow_pg_id,
-        include_ancestor_groups=False,
-        include_descendant_groups=True,
-    )
+    def path_of(group_id):
+        if group_id not in paths:
+            pg = nipyapi.canvas.get_process_group(group_id, "id")
+            paths[group_id] = f"{path_of(pg.component.parent_group_id)}/{pg.component.name}"
+        return paths[group_id]
 
-    candidates = []
-    for processor in _get(processors, "processors", default=[]) or []:
-        candidates.append({
-            "id": _entity_id(processor),
-            "name": _component_name(processor),
-            "kind": "processor",
-            "process_group_path": resolve_path(_component_parent_group_id(processor)),
-        })
-    for controller_service in _get(controller_services, "controller_services", default=[]) or []:
-        candidates.append({
-            "id": _entity_id(controller_service),
-            "name": _component_name(controller_service),
-            "kind": "controller_service",
-            "process_group_path": resolve_path(_component_parent_group_id(controller_service)),
-        })
-    return candidates
-
-
-def resolve_flow_process_group(flow_name):
-    flow_name_upper = flow_name.upper()
-    matches = [pg for pg in list_process_groups() if _component_name(pg).upper() == flow_name_upper]
-    if not matches:
-        raise RuntimeError(f"Flow process group '{flow_name}' was not found")
-    if len(matches) > 1:
-        available = ", ".join(sorted(_component_name(pg) for pg in matches))
-        raise RuntimeError(
-            f"Flow process group '{flow_name}' is ambiguous across root process groups: {available}. "
-            f"Rename the flow process groups to unique names before using service_bindings."
-        )
-    return matches[0]
+    found = [("processor", p) for p in nipyapi.canvas.list_all_processors(flow_pg_id) or []]
+    found += [
+        ("controller_service", cs)
+        for cs in nipyapi.canvas.list_all_controllers(flow_pg_id, descendants=True, include_ancestors=False) or []
+    ]
+    return [
+        {
+            "id": entity.id,
+            "name": entity.component.name,
+            "kind": kind,
+            "process_group_path": path_of(entity.component.parent_group_id),
+        }
+        for kind, entity in found
+    ]
 
 
 def resolve_service_binding_target(target_name, candidates):
@@ -278,377 +115,156 @@ def resolve_service_binding_target(target_name, candidates):
     if not matches:
         raise RuntimeError(f"Service binding target '{target_name}' was not found in the imported flow")
     if len(matches) > 1:
-        descriptions = ", ".join(
-            f"{candidate['kind']} at {candidate['process_group_path']}"
-            for candidate in matches
-        )
+        descriptions = ", ".join(f"{c['kind']} at {c['process_group_path']}" for c in matches)
         raise RuntimeError(f"Service binding target '{target_name}' is ambiguous: {descriptions}")
     return matches[0]
 
 
 def build_root_pg_service_maps(declared_root_pg_services):
-    declared_by_name = defaultdict(list)
-    for service in declared_root_pg_services or []:
-        declared_by_name[service["name"]].append(service)
-    duplicate_declared = [name for name, values in declared_by_name.items() if len(values) > 1]
-    if duplicate_declared:
-        duplicates = ", ".join(sorted(duplicate_declared))
-        raise RuntimeError(f"Duplicate root_pg_controller_services declarations are not supported: {duplicates}")
-
-    live_services = list_root_pg_controller_services()
-    live_by_name = defaultdict(list)
-    for service in live_services:
-        name = _component_name(service)
-        live_by_name[name].append(service)
-
+    """{name: id} for each declared root process group service; each must exist exactly once."""
+    duplicates = duplicate_names(declared_root_pg_services)
+    if duplicates:
+        raise RuntimeError(
+            f"Duplicate root_pg_controller_services declarations are not supported: {', '.join(duplicates)}"
+        )
     name_to_id = {}
-    for name in declared_by_name:
-        matches = live_by_name.get(name, [])
-        if len(matches) != 1:
-            if not matches:
-                raise RuntimeError(f"Referenced root PG controller service '{name}' was not found on the runtime")
+    for name in (service["name"] for service in declared_root_pg_services or []):
+        match = nipyapi.canvas.get_controller(
+            name, "name", greedy=False, parent_pg="root", descendants=False,
+            include_ancestors=False, include_reporting_tasks=False,
+        )
+        if not match:
+            raise RuntimeError(f"Referenced root PG controller service '{name}' was not found on the runtime")
+        if isinstance(match, list):
             raise RuntimeError(f"Referenced root PG controller service '{name}' is ambiguous on the runtime")
-        name_to_id[name] = _entity_id(matches[0])
+        name_to_id[name] = match.id
     return name_to_id
 
 
 def build_root_pg_service_uuid_to_name_map(live_services):
-    reverse_map = {}
+    """{id: name} for described root services whose name is unique."""
     grouped = defaultdict(list)
     for service in live_services or []:
-        grouped[_get(service, "name")].append(service)
-    for name, services in grouped.items():
-        if not name or len(services) != 1:
-            continue
-        service = services[0]
-        service_id = _get(service, "id") or _entity_id(service)
-        if service_id:
-            reverse_map[str(service_id)] = name
-    return reverse_map
+        grouped[service.get("name")].append(service)
+    return {
+        str(services[0]["id"]): name
+        for name, services in grouped.items()
+        if name and len(services) == 1 and services[0].get("id")
+    }
 
 
-def _fetch_target_entity(candidate):
-    if candidate["kind"] == "processor":
-        return nipyapi.nifi.ProcessorsApi().get_processor(id=candidate["id"])
-    return nipyapi.nifi.ControllerServicesApi().get_controller_service(id=candidate["id"])
-
-
-def _properties_for_candidate(entity, candidate):
-    if candidate["kind"] == "processor":
-        return _processor_properties(entity)
-    return _controller_service_properties(entity)
-
-
-def _descriptors_for_candidate(entity, candidate):
-    if candidate["kind"] == "processor":
-        return _processor_descriptors(entity)
-    return _controller_service_descriptors(entity)
-
-
-def _ensure_existing_descriptor_is_supported(candidate, property_name, descriptor, removal_attempt):
-    if not _descriptor_identifies_controller_service(descriptor):
+def _check_descriptor(candidate, property_name, descriptor, removal):
+    if not descriptor.identifies_controller_service:
+        raise RuntimeError(f"{_summary(candidate)} property '{property_name}' does not identify a controller service")
+    if descriptor.sensitive:
         raise RuntimeError(
-            f"{_controller_service_target_summary(candidate)} property '{property_name}' does not identify a controller service"
+            f"{_summary(candidate)} property '{property_name}' is sensitive and cannot be managed via service_bindings"
         )
-    if _descriptor_sensitive(descriptor):
-        raise RuntimeError(
-            f"{_controller_service_target_summary(candidate)} property '{property_name}' is sensitive and cannot be managed via service_bindings"
-        )
-    if removal_attempt and _descriptor_required(descriptor):
-        raise RuntimeError(
-            f"{_controller_service_target_summary(candidate)} property '{property_name}' is required and cannot be removed"
-        )
+    if removal and descriptor.required:
+        raise RuntimeError(f"{_summary(candidate)} property '{property_name}' is required and cannot be removed")
 
 
 def inspect_service_binding_entry(candidate, binding_spec, root_pg_service_name_to_id):
-    entity = _fetch_target_entity(candidate)
-    properties = _properties_for_candidate(entity, candidate)
-    descriptors = _descriptors_for_candidate(entity, candidate)
+    """Check a binding against the target's descriptors and work out what it would write.
 
-    resolved_properties = {}
-    probe_properties = set()
-    drift = False
+    A property the target does not yet describe is probed: it is written as a
+    dynamic property and checked once NiFi has described it.
+    """
+    entity = _fetch(candidate)
+    kind = _KINDS[candidate["kind"]]
+    properties, descriptors = kind["properties"](entity), kind["descriptors"](entity)
 
-    for property_name, desired_service_name in binding_spec.get("properties", {}).items():
+    writes, probe, needs_change = {}, set(), False
+    for property_name, service_name in binding_spec.get("properties", {}).items():
         descriptor = descriptors.get(property_name)
-        if desired_service_name is None:
+        if service_name is None:
             if descriptor is not None:
-                _ensure_existing_descriptor_is_supported(candidate, property_name, descriptor, removal_attempt=True)
-            if property_name in properties:
-                drift = True
+                _check_descriptor(candidate, property_name, descriptor, removal=True)
+            writes[property_name] = None
+            needs_change = needs_change or property_name in properties
             continue
-
-        if desired_service_name not in root_pg_service_name_to_id:
+        if service_name not in root_pg_service_name_to_id:
             raise RuntimeError(
-                f"Service binding for {_controller_service_target_summary(candidate)} references unknown root PG controller service '{desired_service_name}'"
+                f"Service binding for {_summary(candidate)} references unknown root PG controller service '{service_name}'"
             )
-        resolved_properties[property_name] = root_pg_service_name_to_id[desired_service_name]
+        writes[property_name] = root_pg_service_name_to_id[service_name]
         if descriptor is None:
-            probe_properties.add(property_name)
+            probe.add(property_name)
         else:
-            _ensure_existing_descriptor_is_supported(candidate, property_name, descriptor, removal_attempt=False)
+            _check_descriptor(candidate, property_name, descriptor, removal=False)
+        needs_change = needs_change or properties.get(property_name, _ABSENT) != writes[property_name]
 
-        current_value = properties.get(property_name, _ABSENT)
-        if current_value != resolved_properties[property_name]:
-            drift = True
-
-    return {
-        "candidate": candidate,
-        "binding": binding_spec,
-        "resolved_properties": resolved_properties,
-        "probe_properties": probe_properties,
-        "needs_change": drift,
-    }
+    return {"candidate": candidate, "binding": binding_spec, "writes": writes, "probe": probe,
+            "needs_change": needs_change}
 
 
-def _capture_binding_restore_context(plan):
+def _apply(plan):
+    """Write one binding, then check NiFi accepted it; raises on any shortfall."""
     candidate = plan["candidate"]
-    binding_spec = plan["binding"]
-    entity = _fetch_target_entity(candidate)
-    properties = _properties_for_candidate(entity, candidate)
-    return {
-        "candidate": candidate,
-        "binding": binding_spec,
-        "original_entity": entity,
-        "original_values": {
-            property_name: properties.get(property_name, _ABSENT)
-            for property_name in binding_spec.get("properties", {})
-        },
-        "original_target_state": _target_operational_state(candidate, entity),
-    }
+    kind = _KINDS[candidate["kind"]]
+    entity = _write(candidate, plan["writes"])
 
-
-def _stop_processor_if_needed(candidate, entity):
-    if not _is_processor_running(entity):
-        return entity
-    body = _build_run_status_entity(entity, "STOPPED", ["ProcessorRunStatusEntity"])
-    method, _ = _select_api_method(nipyapi.nifi.ProcessorsApi(), ["update_run_status5", "update_run_status4"], "ProcessorsApi")
-    method(id=candidate["id"], body=body)
-    deadline = time.time() + 30
-    while True:
-        entity = _fetch_target_entity(candidate)
-        if not _is_processor_running(entity):
-            return entity
-        if time.time() >= deadline:
-            raise RuntimeError(f"{_controller_service_target_summary(candidate)} did not stop within 30s")
-        time.sleep(1)
-
-
-def _disable_controller_service_if_needed(candidate, entity):
-    if not _is_controller_service_enabled(entity):
-        return entity
-    body = _build_model(
-        "ControllerServiceRunStatusEntity",
-        revision=_get(entity, "revision"),
-        state="DISABLED",
-    )
-    method, _ = _select_api_method(
-        nipyapi.nifi.ControllerServicesApi(),
-        ["update_run_status2", "update_run_status1"],
-        "ControllerServicesApi",
-    )
-    method(id=candidate["id"], body=body)
-    deadline = time.time() + 30
-    while True:
-        entity = _fetch_target_entity(candidate)
-        if not _is_controller_service_enabled(entity):
-            return entity
-        if time.time() >= deadline:
-            raise RuntimeError(f"{_controller_service_target_summary(candidate)} did not disable within 30s")
-        time.sleep(1)
-
-
-def _prepare_target_for_update(candidate, entity):
-    if candidate["kind"] == "processor":
-        return _stop_processor_if_needed(candidate, entity)
-    return _disable_controller_service_if_needed(candidate, entity)
-
-
-def _update_target_properties(candidate, entity, properties):
-    revision = _get(entity, "revision")
-    if candidate["kind"] == "processor":
-        body = _build_model(
-            "ProcessorEntity",
-            id=candidate["id"],
-            revision=revision,
-            component=_build_model(
-                "ProcessorDTO",
-                id=candidate["id"],
-                config=_build_model("ProcessorConfigDTO", properties=properties),
-            ),
-        )
-        return nipyapi.nifi.ProcessorsApi().update_processor(id=candidate["id"], body=body)
-
-    body = _build_model(
-        "ControllerServiceEntity",
-        id=candidate["id"],
-        revision=revision,
-        component=_build_model(
-            "ControllerServiceDTO",
-            id=candidate["id"],
-            properties=properties,
-        ),
-    )
-    return nipyapi.nifi.ControllerServicesApi().update_controller_service(id=candidate["id"], body=body)
-
-
-def _verify_probe_results(candidate, entity, probe_properties):
-    if not probe_properties:
-        return
-    descriptors = _descriptors_for_candidate(entity, candidate)
-    for property_name in probe_properties:
+    descriptors = kind["descriptors"](entity)
+    for property_name in plan["probe"]:
         descriptor = descriptors.get(property_name)
-        if descriptor is None:
+        if descriptor is None or not descriptor.dynamic:
             raise RuntimeError(
-                f"{_controller_service_target_summary(candidate)} property '{property_name}' did not materialize after the dynamic-property probe"
+                f"{_summary(candidate)} property '{property_name}' did not materialize as a dynamic property"
             )
-        if not _descriptor_dynamic(descriptor):
+        _check_descriptor(candidate, property_name, descriptor, removal=False)
+
+    try:
+        entity = nipyapi.utils.wait_for_validation(lambda: _fetch(candidate))
+    except ValueError:
+        raise RuntimeError(f"{_summary(candidate)} was still validating after the binding update") from None
+    if entity.component.validation_status != "VALID":
+        errors = "; ".join(str(e) for e in entity.component.validation_errors or []) or entity.component.validation_status
+        raise RuntimeError(f"{_summary(candidate)} did not validate after binding update: {errors}")
+
+    properties = kind["properties"](entity)
+    for property_name, value in plan["writes"].items():
+        if value is None and property_name in properties:
+            raise RuntimeError(f"{_summary(candidate)} property '{property_name}' could not be removed")
+        if value is not None and properties.get(property_name) != value:
             raise RuntimeError(
-                f"{_controller_service_target_summary(candidate)} property '{property_name}' did not materialize as a dynamic property"
+                f"{_summary(candidate)} property '{property_name}' was expected to reference "
+                f"'{plan['binding']['properties'][property_name]}' but did not"
             )
-        _ensure_existing_descriptor_is_supported(candidate, property_name, descriptor, removal_attempt=False)
-
-
-def _verify_applied_properties(candidate, entity, binding_spec, resolved_properties):
-    properties = _properties_for_candidate(entity, candidate)
-    for property_name, desired_service_name in binding_spec.get("properties", {}).items():
-        if desired_service_name is None:
-            if property_name in properties:
-                raise RuntimeError(
-                    f"{_controller_service_target_summary(candidate)} property '{property_name}' could not be removed"
-                )
-            continue
-        desired_id = resolved_properties[property_name]
-        actual_value = properties.get(property_name)
-        if actual_value != desired_id:
-            raise RuntimeError(
-                f"{_controller_service_target_summary(candidate)} property '{property_name}' was expected to reference '{desired_service_name}' but was '{_property_value_repr(actual_value)}'"
-            )
-
-
-def _set_target_operational_state(candidate, state):
-    state = str(state or "").upper()
-    if candidate["kind"] == "processor":
-        current = _fetch_target_entity(candidate)
-        if _target_operational_state(candidate, current) == state:
-            return current
-        body = _build_run_status_entity(current, state, ["ProcessorRunStatusEntity"])
-        method, _ = _select_api_method(nipyapi.nifi.ProcessorsApi(), ["update_run_status5", "update_run_status4"], "ProcessorsApi")
-        method(id=candidate["id"], body=body)
-        deadline = time.time() + 30
-        while True:
-            current = _fetch_target_entity(candidate)
-            if _target_operational_state(candidate, current) == state:
-                return current
-            if time.time() >= deadline:
-                raise RuntimeError(f"{_controller_service_target_summary(candidate)} did not reach state {state} within 30s")
-            time.sleep(1)
-
-    current = _fetch_target_entity(candidate)
-    if _target_operational_state(candidate, current) == state:
-        return current
-    body = _build_model(
-        "ControllerServiceRunStatusEntity",
-        revision=_get(current, "revision"),
-        state=state,
-    )
-    method, _ = _select_api_method(
-        nipyapi.nifi.ControllerServicesApi(),
-        ["update_run_status2", "update_run_status1"],
-        "ControllerServicesApi",
-    )
-    method(id=candidate["id"], body=body)
-    deadline = time.time() + 30
-    while True:
-        current = _fetch_target_entity(candidate)
-        if _target_operational_state(candidate, current) == state:
-            return current
-        if time.time() >= deadline:
-            raise RuntimeError(f"{_controller_service_target_summary(candidate)} did not reach state {state} within 30s")
-        time.sleep(1)
-
-
-def _rollback_binding_entry(candidate, original_values, original_target_state=None):
-    entity = _prepare_target_for_update(candidate, _fetch_target_entity(candidate))
-    rollback_properties = {
-        property_name: (None if value is _ABSENT else value)
-        for property_name, value in original_values.items()
-    }
-    _update_target_properties(candidate, entity, rollback_properties)
-    restored_entity = _fetch_target_entity(candidate)
-    if original_target_state:
-        restored_entity = _set_target_operational_state(candidate, original_target_state)
-    return restored_entity
-
-
-def apply_service_binding_entry(plan, restore_context):
-    candidate = plan["candidate"]
-    binding_spec = plan["binding"]
-    entity = _prepare_target_for_update(candidate, restore_context["original_entity"])
-    _update_target_properties(candidate, entity, {
-        property_name: plan["resolved_properties"].get(property_name)
-        if desired_service_name is not None else None
-        for property_name, desired_service_name in binding_spec.get("properties", {}).items()
-    })
-    entity = _fetch_target_entity(candidate)
-    _verify_probe_results(candidate, entity, plan["probe_properties"])
-    entity = _await_validation(candidate)
-    if not _validation_is_valid(entity):
-        errors = "; ".join(str(error) for error in _validation_errors(entity)) or (_validation_status(entity) or "unknown validation error")
-        raise RuntimeError(f"{_controller_service_target_summary(candidate)} did not validate after binding update: {errors}")
-    _verify_applied_properties(candidate, entity, binding_spec, plan["resolved_properties"])
-    return entity
-
-
-def _restore_binding_context(restore_context):
-    return _rollback_binding_entry(
-        restore_context["candidate"],
-        restore_context["original_values"],
-        restore_context.get("original_target_state"),
-    )
 
 
 def describe_flow_service_bindings(flow_pg_id, flow_name, binding_specs, root_pg_service_uuid_to_name):
     candidates = discover_service_binding_targets(flow_pg_id, flow_name)
     described = []
     for binding_spec in binding_specs or []:
-        entry = {
-            "target": binding_spec["target"],
-            "state": "known",
-            "properties": {},
-            "issues": [],
-        }
+        entry = {"target": binding_spec["target"], "state": "known", "properties": {}, "issues": []}
         try:
             candidate = resolve_service_binding_target(binding_spec["target"], candidates)
-            entity = _fetch_target_entity(candidate)
-            descriptors = _descriptors_for_candidate(entity, candidate)
-            properties = _properties_for_candidate(entity, candidate)
+            entity = _fetch(candidate)
+            kind = _KINDS[candidate["kind"]]
+            properties, descriptors = kind["properties"](entity), kind["descriptors"](entity)
             entry["target_kind"] = candidate["kind"]
             entry["process_group_path"] = candidate["process_group_path"]
-            entry["validation_status"] = _validation_status(entity)
-            entry["validation_errors"] = _validation_errors(entity)
+            entry["validation_status"] = entity.component.validation_status
+            entry["validation_errors"] = list(entity.component.validation_errors or [])
             for property_name in binding_spec.get("properties", {}):
-                descriptor = descriptors.get(property_name)
                 live_value = properties.get(property_name)
-                property_state = {"configured": property_name in properties}
-                if live_value is None:
-                    property_state["service"] = None
-                elif str(live_value) in root_pg_service_uuid_to_name:
-                    property_state["service"] = root_pg_service_uuid_to_name[str(live_value)]
-                elif _UUID_RE.match(str(live_value or "")):
-                    property_state["service"] = None
-                    property_state["warning"] = "Unmanaged controller service reference"
-                else:
-                    property_state["service"] = None
-                    property_state["warning"] = "Non-controller-service value configured"
+                state = {"configured": property_name in properties, "service": None}
+                if live_value is not None:
+                    if str(live_value) in root_pg_service_uuid_to_name:
+                        state["service"] = root_pg_service_uuid_to_name[str(live_value)]
+                    elif nipyapi.utils.is_uuid(str(live_value)):
+                        state["warning"] = "Unmanaged controller service reference"
+                    else:
+                        state["warning"] = "Non-controller-service value configured"
+                descriptor = descriptors.get(property_name)
                 if descriptor is not None:
-                    property_state["dynamic"] = _descriptor_dynamic(descriptor)
-                    property_state["required"] = _descriptor_required(descriptor)
-                    if not _descriptor_identifies_controller_service(descriptor):
-                        property_state["warning"] = "Property is not a controller service reference"
-                    if _descriptor_sensitive(descriptor):
-                        property_state["warning"] = "Sensitive controller service bindings are unsupported"
-                entry["properties"][property_name] = property_state
+                    state["dynamic"] = bool(descriptor.dynamic)
+                    state["required"] = bool(descriptor.required)
+                    if not descriptor.identifies_controller_service:
+                        state["warning"] = "Property is not a controller service reference"
+                    if descriptor.sensitive:
+                        state["warning"] = "Sensitive controller service bindings are unsupported"
+                entry["properties"][property_name] = state
         except Exception as exc:
             entry["state"] = "unknown"
             entry["issues"].append(format_safe_exception(exc))
@@ -656,69 +272,65 @@ def describe_flow_service_bindings(flow_pg_id, flow_name, binding_specs, root_pg
     return described
 
 
-def reconcile_service_bindings(flow_spec, root_pg_controller_service_specs, runtime_url, nifi_pat, nifi_auth=None):
+def reconcile_service_bindings(flow_spec, root_pg_controller_service_specs):
+    """Bind flow components to root process group services; returns whether anything changed.
+
+    Every binding is checked before anything is written. When something must
+    change, the flow's processors are stopped first. If a write fails, every
+    written target gets its original values and state back, and the processors
+    that were running are started again.
+    """
     binding_specs = flow_spec.get("service_bindings") or []
     if not binding_specs:
         return False
+    flow_name = flow_spec["name"]
     if "start" not in flow_spec:
-        raise RuntimeError(f"Flow '{flow_spec['name']}' declares service_bindings and must explicitly set start")
+        raise RuntimeError(f"Flow '{flow_name}' declares service_bindings and must explicitly set start")
 
-    configure_nifi(runtime_url, pat=nifi_pat, nifi_auth=nifi_auth)
-    pg = resolve_flow_process_group(flow_spec["name"])
+    pg = find_flow_pg_by_name(flow_name)
+    if not pg:
+        raise RuntimeError(f"Flow process group '{flow_name}' was not found")
 
     root_name_to_id = build_root_pg_service_maps(root_pg_controller_service_specs)
-    candidates = discover_service_binding_targets(pg.id, flow_spec["name"])
-
-    plans = []
-    any_drift = False
-    for binding_spec in binding_specs:
-        candidate = resolve_service_binding_target(binding_spec["target"], candidates)
-        plan = inspect_service_binding_entry(candidate, binding_spec, root_name_to_id)
-        plans.append(plan)
-        any_drift = any_drift or plan["needs_change"]
-
-    if not any_drift:
-        print(f"[bindings] '{flow_spec['name']}' already matches the declared service bindings")
+    candidates = discover_service_binding_targets(pg.id, flow_name)
+    plans = [
+        inspect_service_binding_entry(resolve_service_binding_target(spec["target"], candidates), spec, root_name_to_id)
+        for spec in binding_specs
+    ]
+    plans = [plan for plan in plans if plan["needs_change"]]
+    if not plans:
+        print(f"[bindings] '{flow_name}' already matches the declared service bindings")
         return False
 
-    flow_was_running = _flow_is_running(pg)
-    _quiesce_flow(pg.id, flow_spec["name"])
-    applied_contexts = []
-    current_context = None
+    running = [p.id for p in nipyapi.canvas.list_all_processors(pg.id) or [] if p.component.state == "RUNNING"]
+    print(f"[bindings] Quiescing flow '{flow_name}' before applying service binding drift")
+    nipyapi.canvas.schedule_process_group(pg.id, False)
+
+    touched = []
     try:
         for plan in plans:
-            if not plan["needs_change"]:
-                continue
-            current_context = _capture_binding_restore_context(plan)
-            apply_service_binding_entry(plan, current_context)
-            applied_contexts.append(current_context)
-            current_context = None
+            candidate = plan["candidate"]
+            kind = _KINDS[candidate["kind"]]
+            entity = _fetch(candidate)
+            properties = kind["properties"](entity)
+            touched.append((candidate, {name: properties.get(name) for name in plan["writes"]}, kind["state"](entity)))
+            _apply(plan)
     except Exception as original_error:
-        restoration_failures = []
-        if current_context is not None:
+        failures = []
+        for candidate, original_values, original_state in reversed(touched):
             try:
-                _restore_binding_context(current_context)
+                _write(candidate, original_values)
+                _set_state(candidate, original_state)
             except Exception as exc:
-                restoration_failures.append(f"current entry restore failed: {format_safe_exception(exc)}")
-        for restore_context in reversed(applied_contexts):
+                failures.append(f"restore failed for {_summary(candidate)}: {format_safe_exception(exc)}")
+        for processor_id in running:
             try:
-                _restore_binding_context(restore_context)
+                nipyapi.canvas.schedule_processor(nipyapi.canvas.get_processor(processor_id, "id"), True)
             except Exception as exc:
-                restoration_failures.append(
-                    f"restore failed for {_controller_service_target_summary(restore_context['candidate'])}: {format_safe_exception(exc)}"
-                )
-        if flow_was_running:
-            try:
-                start_flow(pg.id, flow_spec["name"])
-            except Exception as exc:
-                restoration_failures.append(f"flow restoration failed: {format_safe_exception(exc)}")
-        if restoration_failures:
-            raise RuntimeError(
-                f"Service binding sequence failed for flow '{flow_spec['name']}': {format_safe_exception(original_error)}. "
-                f"Restoration failures: {'; '.join(restoration_failures)}"
-            ) from original_error
+                failures.append(f"restart failed for processor {processor_id}: {format_safe_exception(exc)}")
+        outcome = (f"Restoration failures: {'; '.join(failures)}" if failures
+                   else "The original values and run state were restored.")
         raise RuntimeError(
-            f"Service binding sequence failed for flow '{flow_spec['name']}': {format_safe_exception(original_error)}. "
-            f"The original values and run state were restored."
+            f"Service binding sequence failed for flow '{flow_name}': {format_safe_exception(original_error)}. {outcome}"
         ) from original_error
     return True

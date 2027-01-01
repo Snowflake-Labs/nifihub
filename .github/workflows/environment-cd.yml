@@ -21,6 +21,7 @@ jobs:
     outputs:
       environments: ${{ steps.diff.outputs.items }}
       has_changes: ${{ steps.diff.outputs.has_changes }}
+      base_sha: ${{ steps.diff.outputs.base_sha }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -30,18 +31,11 @@ jobs:
         id: diff
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          DISPATCH_ENV: ${{ inputs.environment_name }}
         run: |
           pip install pyyaml -q
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.environment_name }}" ]; then
-            ENV="${{ inputs.environment_name }}"
-            CONFIG="environments/${ENV}/config.yaml"
-            if [ ! -f "$CONFIG" ]; then
-              echo "Error: $CONFIG not found" >&2
-              exit 1
-            fi
-            GITHUB_ENV_NAME=$(python -c "import yaml; c=yaml.safe_load(open('$CONFIG')); print(c['account']['github_environment'])")
-            echo "items=[{\"config_env\":\"${ENV}\",\"github_env\":\"${GITHUB_ENV_NAME}\"}]" >> "$GITHUB_OUTPUT"
-            echo "has_changes=true" >> "$GITHUB_OUTPUT"
+          if [ -n "$DISPATCH_ENV" ]; then
+            python scripts/cd/detect_environments.py "$GITHUB_OUTPUT" --env "$DISPATCH_ENV"
           else
             python scripts/cd/detect_environments.py "$GITHUB_OUTPUT"
           fi
@@ -55,7 +49,15 @@ jobs:
       matrix:
         item: ${{ fromJSON(needs.detect.outputs.environments) }}
     environment: ${{ matrix.item.github_env }}
-
+    # One apply at a time per GitHub Environment, across runs. Applies queue in
+    # order; none is cancelled, running or pending.
+    concurrency:
+      group: env-cd-apply-${{ matrix.item.github_env }}
+      cancel-in-progress: false
+      queue: max
+    env:
+      CONFIG_ENV: ${{ matrix.item.config_env }}
+      BASE_SHA: ${{ needs.detect.outputs.base_sha }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -79,10 +81,19 @@ jobs:
           SNOWFLAKE_PAT: ${{ secrets.SNOWFLAKE_PAT }}
           SNOWFLAKE_ROLE: ${{ vars.SNOWFLAKE_ROLE }}
           NIFI_RUNTIME_PAT: ${{ secrets.NIFI_RUNTIME_PAT }}
+          GH_SECRETS_JSON: ${{ toJSON(secrets) }}
+          GH_VARS_JSON: ${{ toJSON(vars) }}
         run: |
+          if [ -n "$BASE_SHA" ]; then
+            git show "$BASE_SHA:environments/$CONFIG_ENV/config.yaml" > /tmp/previous-config.yaml 2>/dev/null || true
+          fi
           cd scripts/cd
-          python describe_live_state.py ../../environments/${{ matrix.item.config_env }}/config.yaml > /tmp/live-state.json
-          python diff_live.py /tmp/live-state.json ../../environments/${{ matrix.item.config_env }}/config.yaml > /tmp/live-diff.json
+          if [ -s /tmp/previous-config.yaml ]; then
+            python describe_live_state.py "../../environments/$CONFIG_ENV/config.yaml" /tmp/previous-config.yaml > /tmp/live-state.json
+          else
+            python describe_live_state.py "../../environments/$CONFIG_ENV/config.yaml" > /tmp/live-state.json
+          fi
+          python diff_live.py /tmp/live-state.json "../../environments/$CONFIG_ENV/config.yaml" > /tmp/live-diff.json
           python translate_live_diff.py /tmp/live-diff.json > /tmp/changes.json
           echo "--- Change Plan ---"
           cat /tmp/changes.json
@@ -94,9 +105,8 @@ jobs:
           SNOWFLAKE_PAT: ${{ secrets.SNOWFLAKE_PAT }}
           SNOWFLAKE_ROLE: ${{ vars.SNOWFLAKE_ROLE }}
           NIFI_RUNTIME_PAT: ${{ secrets.NIFI_RUNTIME_PAT }}
-          NIFIHUB_REGISTRY_PAT: ${{ secrets.NIFIHUB_REGISTRY_PAT }}
           GH_SECRETS_JSON: ${{ toJSON(secrets) }}
           GH_VARS_JSON: ${{ toJSON(vars) }}
         run: |
           cd scripts/cd
-          python orchestrate.py /tmp/changes.json ../../environments/${{ matrix.item.config_env }}/config.yaml
+          python orchestrate.py /tmp/changes.json

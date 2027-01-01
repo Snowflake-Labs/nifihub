@@ -92,3 +92,4 @@ pytest flows/<bucket>/tests/ -v
 - Tests are named `Test<ClassName>.java` and live in `src/test/java/`
 - Code coverage must be >= 80%
 - Flow tests use `pytest` with `nipyapi`
+- CD script tests (`scripts/cd/tests/`) are unit tests of NiFi Hub's logic against stubbed nipyapi functions. `conftest.py` holds what more than one test module uses: the strict nipyapi stub, the import fixtures, and shared test doubles. A builder or fake used by one module stays in that module, beside the tests that read it. When a second module needs it, move it to `conftest.py` rather than copy it.

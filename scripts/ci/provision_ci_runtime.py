@@ -16,8 +16,9 @@
 #!/usr/bin/env python3
 """Provision an ephemeral CI runtime from a test YAML configuration.
 
-Creates network rules, EAI, runtime, waits for ACTIVE, then sets up
-flow registries, controller services, and parameter providers.
+Creates network rules, EAI and the runtime, then applies the config's flow
+registries, controller services, parameter providers (including the
+auto-provisioned one) and any root parameter context and root services.
 
 Outputs the runtime URL to stdout for use by subsequent steps.
 
@@ -27,57 +28,24 @@ Usage:
         --runtime-name CI_POSTGRES_CDC_DEMO_114_12345
 """
 import argparse
-import json
 import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "cd"))
 
-import yaml
-
-from manage_deployment import snow_sql
+from environment_config import load_config
+from safe_exceptions import format_safe_exception
+from snowflake_sql import conn_from_env
 from manage_eai import create_runtime_eai
-from manage_runtime import create_runtime, describe_runtime
-from manage_parameters import resolve_value
-from setup_registry_client import setup as setup_registry
-from manage_flows import configure_nifi
-from manage_controller_services import reconcile_controller_services
-from manage_parameter_providers import reconcile_parameter_providers
-
-
-def get_conn():
-    return {
-        "account_url": os.environ["SNOWFLAKE_ACCOUNT_URL"],
-        "pat": os.environ["SNOWFLAKE_PAT"],
-        "user": os.environ["SNOWFLAKE_USER"],
-        "role": os.environ.get("SNOWFLAKE_ROLE", "OPENFLOW_ADMIN"),
-    }
-
-
-def get_runtime_url(database, schema, runtime_name, conn):
-    rows = snow_sql(
-        f"DESCRIBE OPENFLOW RUNTIME {database}.{schema}.{runtime_name}",
-        **conn
-    )
-    if not rows:
-        return ""
-    row = rows[0] if isinstance(rows, list) else rows
-    server_url = row.get("server_url") or row.get("SERVER_URL")
-    if server_url:
-        url = server_url.rstrip("/")
-        if url.endswith("/nifi"):
-            url = url[:-5] + "/nifi-api"
-        else:
-            url = url + "/nifi-api"
-        return url
-    return ""
+from manage_runtime import create_runtime, get_runtime_url
+from manage_flows import nifi_session
+from nifi_runtime import apply_runtime_nifi
 
 
 def provision(config_path, runtime_name):
-    with open(config_path) as f:
-        config = yaml.safe_load(f)
+    config = load_config(config_path)
 
-    conn = get_conn()
+    conn = conn_from_env()
     deployment = config["deployment"]
     database = config["database"]
     schema = config["schema"]
@@ -100,33 +68,18 @@ def provision(config_path, runtime_name):
         execute_as_role,
         eai_names=[eai],
         display_name=f"CI Runtime - {runtime_name}",
-        comment=f"Ephemeral CI runtime for flow testing",
+        comment="Ephemeral CI runtime for flow testing",
         **conn
     )
 
-    runtime_url = get_runtime_url(database, schema, runtime_name, conn)
+    runtime_url = get_runtime_url(runtime_name, database, schema, **conn)
     if not runtime_url:
         raise RuntimeError(f"Could not get runtime URL for {runtime_name}")
 
     print(f"[ci] Runtime URL: {runtime_url}", file=sys.stderr)
 
-    nifi_pat = os.environ["NIFI_RUNTIME_PAT"]
-    configure_nifi(runtime_url, nifi_pat)
-
-    for rc in config.get("flow_registries", []):
-        properties = {k: resolve_value(v) for k, v in rc.get("properties", {}).items()}
-        setup_registry(
-            rc["name"], properties, runtime_url, nifi_pat,
-            type_override=rc.get("type"),
-        )
-
-    services = config.get("controller_services", [])
-    if services:
-        reconcile_controller_services(services, runtime_url, nifi_pat)
-
-    providers = config.get("parameter_providers", [])
-    if providers:
-        reconcile_parameter_providers(providers, runtime_url, nifi_pat)
+    with nifi_session({"name": runtime_name, **config}, runtime_url):
+        apply_runtime_nifi(config)
 
     print(runtime_url)
     return runtime_url
@@ -145,7 +98,7 @@ def main():
             with open(args.output_file, "w") as f:
                 f.write(url)
     except Exception as exc:
-        print(f"[ci] Provisioning failed: {exc}", file=sys.stderr)
+        print(f"[ci] Provisioning failed: {format_safe_exception(exc)}", file=sys.stderr)
         sys.exit(1)
 
 

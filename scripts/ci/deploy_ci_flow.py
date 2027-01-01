@@ -28,25 +28,20 @@ Usage:
         --output-file /tmp/pg_id.txt
 """
 import argparse
-import json
 import os
-import re
 import sys
 import tempfile
-import uuid
 
 import requests
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "cd"))
 
 import nipyapi
-import yaml
 
-from manage_flows import configure_nifi, find_flow_pg_by_name, start_flow, get_root_pg_id
-from manage_parameters import reconcile_flow_parameters, add_inherited_parameter_contexts, resolve_value, apply_parameter_overrides
-from manage_assets import reconcile_flow_assets
-from manage_parameter_providers import reconcile_parameter_providers, fetch_auto_provisioned_provider
-import manage_parameter_providers  # noqa: F401 — triggers monkey patch
+from environment_config import load_config
+from manage_flows import nifi_session
+from safe_exceptions import format_safe_exception
+from nifi_runtime import apply_flow, provider_context_names
 
 
 def resolve_nar_url(url):
@@ -59,6 +54,14 @@ def resolve_nar_url(url):
         base = f"{server}/{repo}/releases/download"
         return base + "/" + url[len(prefix):]
     return url
+
+
+def _save_nar(resp, filename):
+    tmp = tempfile.NamedTemporaryFile(suffix=".nar", delete=False)
+    tmp.write(resp.content)
+    tmp.close()
+    print(f"[ci-deploy] Downloaded {filename} ({len(resp.content)} bytes)", file=sys.stderr)
+    return tmp.name, filename
 
 
 def download_nar(url):
@@ -98,126 +101,43 @@ def download_nar(url):
                 redirect_url = resp.headers["Location"]
                 resp = requests.get(redirect_url, timeout=120)
             resp.raise_for_status()
-            tmp = tempfile.NamedTemporaryFile(suffix=".nar", delete=False)
-            tmp.write(resp.content)
-            tmp.close()
-            print(f"[ci-deploy] Downloaded {asset_name} ({len(resp.content)} bytes)", file=sys.stderr)
-            return tmp.name, asset_name
+            return _save_nar(resp, asset_name)
     if "github.com" in url and token:
         headers["Authorization"] = f"token {token}"
     print(f"[ci-deploy] Downloading NAR: {url}", file=sys.stderr)
     resp = requests.get(url, headers=headers, allow_redirects=True, timeout=120)
     resp.raise_for_status()
-    filename = url.split("/")[-1]
-    tmp = tempfile.NamedTemporaryFile(suffix=".nar", delete=False)
-    tmp.write(resp.content)
-    tmp.close()
-    print(f"[ci-deploy] Downloaded {filename} ({len(resp.content)} bytes)", file=sys.stderr)
-    return tmp.name, filename
+    return _save_nar(resp, url.split("/")[-1])
 
 
 def upload_nars(nar_urls):
-    if not nar_urls:
-        return
-    for url in nar_urls:
-        resolved = resolve_nar_url(url)
-        local_path, filename = download_nar(resolved)
+    for url in nar_urls or []:
+        local_path, filename = download_nar(resolve_nar_url(url))
         try:
-            print(f"[ci-deploy] Uploading NAR {filename} to runtime...", file=sys.stderr)
             with open(local_path, "rb") as f:
-                body = f.read()
-            nipyapi.extensions.upload_nar(file_bytes=body, filename=filename, timeout=150)
-            print(f"[ci-deploy] NAR {filename} installed successfully", file=sys.stderr)
+                nar = nipyapi.extensions.upload_nar(file_bytes=f.read(), filename=filename, timeout=150,
+                                                    skip_existing=True)
+            print(f"[ci-deploy] NAR {filename} installed ({nar.identifier})", file=sys.stderr)
         finally:
             os.unlink(local_path)
 
 
-def upload_flow(flow_path):
-    with open(flow_path, "r") as f:
-        flow_def = json.load(f)
-    group_name = flow_def.get("flowContents", {}).get("name", os.path.basename(flow_path))
-    print(f"[ci-deploy] Flow name: {group_name}", file=sys.stderr)
-
-    root_pg_id = get_root_pg_id()
-
-    filename = os.path.basename(flow_path)
-    with open(flow_path, "rb") as fh:
-        file_tuple = (filename, fh.read(), "application/json")
-    result = nipyapi.nifi.ProcessGroupsApi().upload_process_group(
-        id=root_pg_id,
-        file=file_tuple,
-        group_name=group_name,
-        position_x="0.0",
-        position_y="0.0",
-        client_id=str(uuid.uuid4()),
-    )
-
-    pg_id = result.id
-    print(f"[ci-deploy] Uploaded PG: {pg_id}", file=sys.stderr)
-    return pg_id, group_name
-
-
 def deploy(flow_path, config_path, runtime_url, pat):
-    with open(config_path) as f:
-        config = yaml.safe_load(f)
+    config = load_config(config_path)
 
-    base = re.sub(r"/nifi-api/?$", "", re.sub(r"/nifi/?$", "", runtime_url.rstrip("/")))
-    api_base = base + "/nifi-api"
-
-    nifi_auth_cfg = config.get("nifi_auth")
-    nifi_auth = None
-    if nifi_auth_cfg and nifi_auth_cfg.get("type") == "username_password":
-        from manage_parameters import resolve_value
-        nifi_auth = {
-            "type": "username_password",
-            "username": resolve_value(nifi_auth_cfg["username"]),
-            "password": resolve_value(nifi_auth_cfg["password"]),
-            "verify_ssl": nifi_auth_cfg.get("verify_ssl", True),
+    with nifi_session(config, runtime_url, pat=pat):
+        upload_nars(config.get("nars"))
+        imported = nipyapi.ci.import_flow_definition(file_path=flow_path)
+        pg_id, group_name = imported["process_group_id"], imported["process_group_name"]
+        print(f"[ci-deploy] Uploaded '{group_name}': {pg_id}", file=sys.stderr)
+        flow_spec = {
+            **(config.get("flow") or {}),
+            "name": group_name,
+            "provided_parameter_contexts": config.get("provided_parameter_contexts"),
+            "start": True,
         }
-
-    configure_nifi(api_base, pat=pat, nifi_auth=nifi_auth)
-
-    nar_urls = config.get("nars", [])
-    upload_nars(nar_urls)
-
-    pg_id, group_name = upload_flow(flow_path)
-
-    providers = config.get("parameter_providers", [])
-    provider_context_names = []
-    if providers:
-        provider_context_names = reconcile_parameter_providers(providers, api_base, pat, nifi_auth=nifi_auth)
-
-    sensitive_pattern = config.get("sensitive_param_pattern", ".*")
-    auto_names = fetch_auto_provisioned_provider(sensitive_pattern=sensitive_pattern)
-    if auto_names:
-        provider_context_names.extend(auto_names)
-
-    if provider_context_names:
-        pattern = config.get("provided_parameter_contexts")
-        if pattern:
-            filtered = [n for n in provider_context_names if re.fullmatch(pattern, n)]
-            if filtered:
-                print(f"[ci-deploy] Adding inherited contexts: {filtered}", file=sys.stderr)
-                add_inherited_parameter_contexts(pg_id, filtered, pg_name=group_name)
-
-    flow_config = config.get("flow", {})
-
-    assets = flow_config.get("assets", [])
-    if assets:
-        reconcile_flow_assets(pg_id, assets, pg_name=group_name)
-
-    parameters = flow_config.get("parameters", {})
-    if parameters:
-        resolved = {k: resolve_value(v) if v else v for k, v in parameters.items()}
-        reconcile_flow_parameters(pg_id, resolved, pg_name=group_name)
-
-    overrides = flow_config.get("parameter_overrides", {})
-    if overrides:
-        apply_parameter_overrides(pg_id, overrides, pg_name=group_name)
-
-    print(f"[ci-deploy] Starting flow '{group_name}'...", file=sys.stderr)
-    start_flow(pg_id, group_name)
-    print(f"[ci-deploy] Flow started successfully", file=sys.stderr)
+        apply_flow(config, flow_spec, pg_id, provider_context_names(config))
+        print("[ci-deploy] Flow started successfully", file=sys.stderr)
 
     return pg_id
 
@@ -238,9 +158,7 @@ def main():
                 f.write(pg_id)
         print(pg_id)
     except Exception as exc:
-        print(f"[ci-deploy] Failed: {exc}", file=sys.stderr)
-        import traceback
-        traceback.print_exc()
+        print(f"[ci-deploy] Failed: {format_safe_exception(exc)}", file=sys.stderr)
         sys.exit(1)
 
 

@@ -14,22 +14,12 @@
 # limitations under the License.
 
 #!/usr/bin/env python3
-import os
 import sys
 
 import nipyapi
 
-from manage_flows import configure_nifi, list_process_groups
-from manage_controller_services import list_controller_services, list_root_pg_controller_services
 from manage_service_bindings import build_root_pg_service_uuid_to_name_map, describe_flow_service_bindings
-from setup_registry_client import list_registry_clients
 from safe_exceptions import format_safe_exception
-import manage_parameter_providers  # noqa: F401 — triggers monkey patch
-
-
-def list_parameter_providers():
-    result = nipyapi.nifi.FlowApi().get_parameter_providers()
-    return result.parameter_providers or []
 
 
 def _registry_id_to_name(registries):
@@ -46,14 +36,6 @@ def _clean_properties(props):
     if not props:
         return {}
     return {k: v for k, v in props.items() if not _is_sensitive_value(v) and v is not None}
-
-
-def _select_api_method(api, candidate_names):
-    for candidate_name in candidate_names:
-        method = getattr(api, candidate_name, None)
-        if callable(method):
-            return method
-    return None
 
 
 def _empty_root_parameter_context_state(root_pg_id, provider_context_names=None):
@@ -93,19 +75,16 @@ def _blocked_root_parameter_context_state(desired_spec, root_pg_id, context, mes
 
 
 def _list_provider_context_names():
-    flow_api = nipyapi.nifi.FlowApi()
-    pc_api = nipyapi.nifi.ParameterContextsApi()
-    contexts = flow_api.get_parameter_contexts()
     provider_names = []
 
-    for ctx_ref in (contexts.parameter_contexts or []):
+    for ctx_ref in (nipyapi.parameters.list_all_parameter_contexts() or []):
         ctx_id = getattr(ctx_ref, "id", None)
         component = getattr(ctx_ref, "component", None)
         ctx_name = getattr(component, "name", None) or getattr(ctx_ref, "name", None)
         provider_cfg = getattr(component, "parameter_provider_configuration", None)
-        if provider_cfg is None and ctx_id:
+        if component is None and ctx_id:
             try:
-                full_context = pc_api.get_parameter_context(id=ctx_id)
+                full_context = nipyapi.parameters.get_parameter_context(ctx_id, identifier_type="id")
             except Exception:
                 full_context = None
             if full_context is not None:
@@ -119,9 +98,9 @@ def _list_provider_context_names():
 
 
 def _describe_root_parameter_context(desired_spec):
-    root_pg_id = nipyapi.canvas.get_root_pg_id()
     if not desired_spec:
         return {}
+    root_pg_id = nipyapi.canvas.get_root_pg_id()
 
     try:
         provider_context_names = _list_provider_context_names()
@@ -132,7 +111,7 @@ def _describe_root_parameter_context(desired_spec):
     empty_context = empty_state["context"]
 
     try:
-        root_pg = nipyapi.nifi.ProcessGroupsApi().get_process_group(id=root_pg_id)
+        root_pg = nipyapi.canvas.get_process_group(root_pg_id, "id")
     except Exception as exc:
         return _blocked_root_parameter_context_state(
             desired_spec,
@@ -167,9 +146,8 @@ def _describe_root_parameter_context(desired_spec):
             "messages": [],
         }
 
-    pc_api = nipyapi.nifi.ParameterContextsApi()
     try:
-        parameter_context = pc_api.get_parameter_context(id=direct_context.id)
+        parameter_context = nipyapi.parameters.get_parameter_context(direct_context.id, identifier_type="id")
     except Exception as exc:
         return _blocked_root_parameter_context_state(
             desired_spec,
@@ -196,19 +174,8 @@ def _describe_root_parameter_context(desired_spec):
         else:
             parameters[parameter_name] = getattr(parameter, "value", None)
 
-    get_assets = _select_api_method(pc_api, ["get_assets1", "get_assets"])
-    if get_assets is None:
-        return _blocked_root_parameter_context_state(
-            desired_spec,
-            root_pg_id,
-            context,
-            "Failed to inspect root parameter-context assets: unsupported NiFi API method",
-            provider_context_names=provider_context_names,
-            inherited=inherited_contexts,
-            parameters=parameters,
-        )
     try:
-        assets_result = get_assets(context_id=direct_context.id)
+        assets = nipyapi.parameters.list_assets(direct_context.id)
     except Exception as exc:
         return _blocked_root_parameter_context_state(
             desired_spec,
@@ -220,10 +187,7 @@ def _describe_root_parameter_context(desired_spec):
             parameters=parameters,
         )
 
-    assets_by_name = {
-        asset_entity.asset.name: asset_entity.asset
-        for asset_entity in (assets_result.assets or [])
-    }
+    assets_by_name = {asset["name"]: asset for asset in (assets or [])}
     entries = []
     for asset_spec in ((desired_spec or {}).get("assets", []) or []):
         asset_name = asset_spec.get("name")
@@ -239,8 +203,8 @@ def _describe_root_parameter_context(desired_spec):
         parameter = direct_parameters.get(parameter_name)
         asset = assets_by_name.get(asset_name)
         if asset is not None:
-            entry["asset_id"] = getattr(asset, "id", None)
-            entry["missing_content"] = bool(getattr(asset, "missing_content", False))
+            entry["asset_id"] = asset["id"]
+            entry["missing_content"] = bool(asset["missing_content"])
         if parameter is None:
             entry["status"] = "missing_parameter"
             entry["messages"].append("Direct parameter not found in root parameter context")
@@ -284,7 +248,7 @@ def _describe_root_parameter_context(desired_spec):
             continue
 
         reference = references[0]
-        if getattr(reference, "id", None) != getattr(asset, "id", None) or getattr(reference, "name", None) != asset_name:
+        if getattr(reference, "id", None) != (asset or {}).get("id") or getattr(reference, "name", None) != asset_name:
             entry["status"] = "wrong_reference"
             entry["messages"].append("Direct parameter references a different asset")
 
@@ -303,42 +267,24 @@ def _describe_root_parameter_context(desired_spec):
 
 
 def get_flow_parameters(pg_id):
-    api = nipyapi.nifi.ProcessGroupsApi()
-    pg = api.get_process_group(id=pg_id)
+    """Return {name: value} over the flow's context and its inheritance; sensitive values are hidden."""
+    pg = nipyapi.canvas.get_process_group(pg_id, "id")
     pc_ref = pg.component.parameter_context
     if not pc_ref:
         return {}
 
-    pc_api = nipyapi.nifi.ParameterContextsApi()
-    params = {}
-    seen = set()
-
-    def walk(cid):
-        if cid in seen:
-            return
-        seen.add(cid)
-        pc = pc_api.get_parameter_context(id=cid)
-        for p in (pc.component.parameters or []):
-            param = p.parameter
-            if param.name not in params:
-                if param.sensitive:
-                    params[param.name] = "<sensitive>"
-                else:
-                    params[param.name] = param.value
-        for inherited in (pc.component.inherited_parameter_contexts or []):
-            walk(inherited.id)
-
-    walk(pc_ref.id)
-    return params
+    return {
+        name: "<sensitive>" if info["sensitive"] else info["current_value"]
+        for name, info in nipyapi.parameters.get_parameter_ownership_map(pc_ref.id).items()
+    }
 
 
-def describe_nifi_state(runtime_url, pat=None, nifi_auth=None, desired_flows=None, desired_root_parameter_context=None):
-    configure_nifi(runtime_url, pat=pat, nifi_auth=nifi_auth)
+def describe_nifi_state(desired_flows=None, desired_root_parameter_context=None):
 
-    registries = list_registry_clients()
+    registries = nipyapi.versioning.list_registry_clients().registries or []
     reg_id_map = _registry_id_to_name(registries)
 
-    cs_list = list_controller_services()
+    cs_list = nipyapi.canvas.list_all_management_controllers() or []
     controller_services = []
     for cs in cs_list:
         controller_services.append({
@@ -348,7 +294,7 @@ def describe_nifi_state(runtime_url, pat=None, nifi_auth=None, desired_flows=Non
             "properties": _clean_properties(cs.component.properties),
         })
 
-    root_pg_cs_list = list_root_pg_controller_services()
+    root_pg_cs_list = nipyapi.canvas.list_all_controllers("root", descendants=False, include_ancestors=False) or []
     root_pg_controller_services = []
     for cs in root_pg_cs_list:
         root_pg_controller_services.append({
@@ -360,7 +306,7 @@ def describe_nifi_state(runtime_url, pat=None, nifi_auth=None, desired_flows=Non
         })
     root_pg_service_uuid_to_name = build_root_pg_service_uuid_to_name_map(root_pg_controller_services)
 
-    pp_list = list_parameter_providers()
+    pp_list = nipyapi.parameters.list_all_parameter_providers() or []
     parameter_providers = []
     for pp in pp_list:
         parameter_providers.append({
@@ -377,11 +323,11 @@ def describe_nifi_state(runtime_url, pat=None, nifi_auth=None, desired_flows=Non
             "properties": _clean_properties(rc.component.properties),
         })
 
-    process_groups = list_process_groups()
+    process_groups = nipyapi.canvas.list_all_process_groups("root", descendants=False)
     flows = []
     parameters = {}
     desired_flows_by_name = {
-        flow["name"].upper(): flow for flow in (desired_flows or []) if flow.get("name")
+        flow["name"]: flow for flow in (desired_flows or []) if flow.get("name")
     }
 
     for pg in process_groups:
@@ -409,7 +355,7 @@ def describe_nifi_state(runtime_url, pat=None, nifi_auth=None, desired_flows=Non
         else:
             flow_entry["running"] = False
 
-        desired_flow = desired_flows_by_name.get(pg.component.name.upper(), {})
+        desired_flow = desired_flows_by_name.get(pg.component.name, {})
         if desired_flow.get("service_bindings"):
             flow_entry["service_bindings"] = describe_flow_service_bindings(
                 pg.id,
@@ -425,7 +371,7 @@ def describe_nifi_state(runtime_url, pat=None, nifi_auth=None, desired_flows=Non
             if params:
                 parameters[pg.component.name] = params
         except Exception as e:
-            print(f"[nifi] Could not get parameters for '{pg.component.name}': {e}", file=sys.stderr)
+            print(f"[nifi] Could not get parameters for '{pg.component.name}': {format_safe_exception(e)}", file=sys.stderr)
 
     return {
         "controller_services": controller_services,
@@ -436,21 +382,3 @@ def describe_nifi_state(runtime_url, pat=None, nifi_auth=None, desired_flows=Non
         "parameters": parameters,
         "root_parameter_context": _describe_root_parameter_context(desired_root_parameter_context),
     }
-
-
-def main():
-    if len(sys.argv) < 3:
-        print("Usage: describe_nifi_state.py <runtime_url> <pat>", file=sys.stderr)
-        sys.exit(1)
-
-    runtime_url = sys.argv[1]
-    pat = sys.argv[2] if len(sys.argv) > 2 else os.environ.get("NIFI_RUNTIME_PAT", "")
-
-    import json
-    state = describe_nifi_state(runtime_url, pat)
-    json.dump(state, sys.stdout, indent=2)
-    print()
-
-
-if __name__ == "__main__":
-    main()

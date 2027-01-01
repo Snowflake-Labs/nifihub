@@ -222,7 +222,7 @@ deployments:
               Database Driver Locations: "#{Database Driver}"
               Database User: my_user
               Password: "#{POSTGRES_PWD}" # inherited from the Snowflake Secrets Parameter Provider via root_parameter_context
-              Validation Query Timeout: "#{Shared Query Timeout}"
+              Max Wait Time: "#{Shared Query Timeout}"
         root_parameter_context:
           provided_parameter_contexts: ".*POSTGRES"
           parameters:

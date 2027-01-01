@@ -79,18 +79,27 @@ NiFi Hub uses a **GitOps** model for managing Openflow infrastructure. The `envi
 
 When a PR modifies an environment config, the **Environment CD Validate** workflow:
 
-1. Computes the diff between the current and proposed config
-2. Validates the proposed config against the [JSON schema](../environments/schema.json)
-3. Runs connectivity checks against the target Snowflake account
+1. Validates the proposed config against the [JSON schema](../environments/schema.json)
+2. Runs connectivity checks against the target Snowflake account
+3. Describes the live environment and diffs it against the proposed config
 4. Posts a **change plan** comment on the PR showing exactly what resources will be created, modified, or deleted
 
 For bound flows, the change plan reports service-binding drift, binding-health warnings, and fail-closed live-read blockers using controller service names rather than live UUIDs.
 
 This gives reviewers a clear picture of the infrastructure impact before merging.
 
+### What Gets Deleted
+
+- Removing a deployment from the config deletes it and its runtimes on apply.
+- Only deployments removed from the config are deleted, never others on the account. A deployment counts as removed when it is in the config at the previous commit (the PR base for validation; the last successfully applied commit for Environment CD, including manual runs) and not in the current config.
+- Removing a runtime from a listed deployment deletes that runtime.
+- Removing an environment directory deletes nothing.
+
+Validation runs each changed config in the GitHub Environment named by its `account.github_environment`, the same environment Environment CD applies it in. For a config that already exists on the base branch, the base branch's value is used: a PR that changes `github_environment` fails validation, and the new environment is used only after merge. A config that is new in the PR uses the environment it names, so protect sensitive GitHub Environments with deployment branch rules or required reviewers.
+
 ### Applying Changes
 
-When the PR merges to `main`, the **Environment CD** workflow applies the change plan to the target Snowflake account. Each environment runs in a separate GitHub Environment with its own credentials (`SNOWFLAKE_ACCOUNT_URL`, `SNOWFLAKE_USER`, `SNOWFLAKE_PAT`, `SNOWFLAKE_ROLE`).
+When the PR merges to `main`, the **Environment CD** workflow applies the change plan to the target Snowflake account. Each environment runs in a separate GitHub Environment with its own credentials (`SNOWFLAKE_ACCOUNT_URL`, `SNOWFLAKE_USER`, `SNOWFLAKE_PAT`, `SNOWFLAKE_ROLE`). Applies to the same GitHub Environment run one at a time, in the order they were queued; none is cancelled.
 
 When `service_bindings` are declared on a flow, the apply sequence is:
 
@@ -111,7 +120,7 @@ The Environment CD workflow can also be triggered manually without pushing a con
 
 **From the GitHub CLI:**
 ```bash
-gh workflow run environment-cd.yml --field environment_name=demo
+gh workflow run environment-cd.yml --field environment_name=example
 ```
 
 This is useful for force-reconciling after a manual change on the runtime, or for re-running the pipeline after a script fix.
@@ -121,8 +130,8 @@ This is useful for force-reconciling after a manual change on the runtime, or fo
 The same pipeline can be run directly from your machine using `scripts/run-cd.py`:
 
 ```bash
-python scripts/run-cd.py environments/demo/config.yaml --dry-run   # preview only
-python scripts/run-cd.py environments/demo/config.yaml              # apply
+python scripts/run-cd.py environments/example/config.yaml --dry-run   # preview only
+python scripts/run-cd.py environments/example/config.yaml              # apply
 ```
 
 See [Running CD Locally](How-to-Run-CD-Locally) for full instructions including how to run against a local Apache NiFi instance.

@@ -14,54 +14,9 @@
 # limitations under the License.
 
 #!/usr/bin/env python3
-import argparse
-import json
-import os
-import subprocess
-import sys
-import tempfile
-import time
 
 
-def _parse_account(account_url):
-    host = account_url.replace("https://", "").replace("http://", "").rstrip("/")
-    account = host.split(".snowflakecomputing.com")[0] if ".snowflakecomputing.com" in host else host
-    return account, host
-
-
-def snow_sql(sql, account_url, pat, user, role, database=None, schema=None, timeout=120):
-    account, host = _parse_account(account_url)
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".token", delete=False) as f:
-        f.write(pat.strip())
-        token_file = f.name
-    try:
-        cmd = [
-            "snow", "sql", "-q", sql,
-            "-x",
-            "--account", account,
-            "--host", host,
-            "--user", user,
-            "--authenticator", "PROGRAMMATIC_ACCESS_TOKEN",
-            "--token-file-path", token_file,
-            "--role", role,
-            "--format", "json",
-        ]
-        if database:
-            cmd.extend(["--database", database])
-        if schema:
-            cmd.extend(["--schema", schema])
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    finally:
-        os.unlink(token_file)
-    if result.returncode != 0:
-        raise RuntimeError(f"snow sql failed: {result.stderr}\nSQL: {sql}")
-    if result.stdout.strip():
-        return json.loads(result.stdout)
-    return []
-
-
-def fqn(database, schema, name):
-    return f"{database}.{schema}.{name}"
+from snowflake_sql import SnowflakeNotFound, describe, fqn, snow_sql, sql_string
 
 
 REGISTRY_NR_BASE_NAME = "OPENFLOW_NIFIHUB_REGISTRY_NR"
@@ -77,7 +32,7 @@ def eai_name_for_runtime(runtime_name):
 
 
 def create_network_rule(name, rule_type, mode, values, database, schema, **kwargs):
-    value_list = ", ".join(f"'{v}'" for v in values)
+    value_list = ", ".join(sql_string(v) for v in values)
     sql = (
         f"CREATE OR REPLACE NETWORK RULE {fqn(database, schema, name)} "
         f"TYPE = {rule_type} MODE = {mode} VALUE_LIST = ({value_list})"
@@ -88,7 +43,7 @@ def create_network_rule(name, rule_type, mode, values, database, schema, **kwarg
 
 
 def alter_network_rule(name, values, database, schema, **kwargs):
-    value_list = ", ".join(f"'{v}'" for v in values)
+    value_list = ", ".join(sql_string(v) for v in values)
     sql = (
         f"ALTER NETWORK RULE IF EXISTS {fqn(database, schema, name)} SET "
         f"VALUE_LIST = ({value_list})"
@@ -105,12 +60,21 @@ def drop_network_rule(name, database, schema, **kwargs):
     print(f"[eai] Dropped network rule {name}")
 
 
-def eai_exists(name, **kwargs):
+def describe_network_rule(nr_fqn, **kwargs):
+    return describe(f"DESCRIBE NETWORK RULE {nr_fqn}", **kwargs)
+
+
+def describe_eai(name, **kwargs):
+    """The EAI's DESCRIBE rows, or None when it does not exist; other failures raise."""
     try:
-        rows = snow_sql(f"DESCRIBE EXTERNAL ACCESS INTEGRATION {name}", **kwargs)
-        return bool(rows)
-    except Exception:
-        return False
+        return snow_sql(f"DESCRIBE EXTERNAL ACCESS INTEGRATION {name}", **kwargs) or []
+    except SnowflakeNotFound:
+        return None
+
+
+def eai_exists(name, **kwargs):
+    """Whether the EAI exists; a failure other than not-found raises."""
+    return describe(f"DESCRIBE EXTERNAL ACCESS INTEGRATION {name}", **kwargs) is not None
 
 
 def create_eai(name, network_rule_fqns, database, schema, grant_to_role=None, **kwargs):
@@ -171,61 +135,3 @@ def delete_runtime_eai(runtime_name, custom_network_rules, database, schema, **k
     drop_network_rule(registry_nr, database, schema, **kwargs)
     for nr in (custom_network_rules or []):
         drop_network_rule(namespaced_nr_name(runtime_name, nr["name"]), database, schema, **kwargs)
-
-
-def create_all(network_rules, eais, database, schema, **kwargs):
-    for nr in (network_rules or []):
-        create_network_rule(
-            nr["name"], nr["type"], nr["mode"], nr["values"],
-            database, schema, **kwargs
-        )
-    for eai in (eais or []):
-        if isinstance(eai.get("network_rule"), list):
-            create_eai(eai["name"], [fqn(database, schema, nr) for nr in eai["network_rule"]], database, schema, **kwargs)
-        else:
-            create_eai(eai["name"], [fqn(database, schema, eai["network_rule"])], database, schema, **kwargs)
-
-
-def delete_all(eais, network_rules, **kwargs):
-    for eai in (eais or []):
-        drop_eai(eai["name"], **kwargs)
-    for nr in (network_rules or []):
-        drop_network_rule(nr["name"], **kwargs)
-
-
-def main():
-    parser = argparse.ArgumentParser(description="Manage EAIs and network rules")
-    parser.add_argument("action", choices=["create", "delete"])
-    parser.add_argument("--config", required=True, help="JSON config for network rules and EAIs")
-    parser.add_argument("--database", required=True)
-    parser.add_argument("--schema", required=True)
-    parser.add_argument("--account-url", required=True)
-    parser.add_argument("--pat", required=True)
-    parser.add_argument("--user", required=True)
-    parser.add_argument("--role", required=True)
-    args = parser.parse_args()
-
-    config = json.loads(args.config)
-    conn = {
-        "account_url": args.account_url,
-        "pat": args.pat,
-        "user": args.user,
-        "role": args.role,
-    }
-
-    if args.action == "create":
-        create_all(
-            config.get("network_rules", []),
-            config.get("external_access_integrations", []),
-            args.database, args.schema, **conn
-        )
-    elif args.action == "delete":
-        delete_all(
-            config.get("external_access_integrations", []),
-            config.get("network_rules", []),
-            database=args.database, schema=args.schema, **conn
-        )
-
-
-if __name__ == "__main__":
-    main()
