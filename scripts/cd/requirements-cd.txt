@@ -1,4 +1,4 @@
-nipyapi @ git+https://github.com/Chaffelson/nipyapi@891d84fb77bb0fd3fb89cb1c4793aca6c7ce81a8
+nipyapi @ git+https://github.com/Chaffelson/nipyapi@refs/pull/430/head
 requests>=2.31.0
 pyyaml>=6.0
 jsonschema>=4.0

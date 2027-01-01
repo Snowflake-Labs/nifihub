@@ -1,3 +1,3 @@
-nipyapi @ git+https://github.com/Chaffelson/nipyapi@891d84fb77bb0fd3fb89cb1c4793aca6c7ce81a8
+nipyapi @ git+https://github.com/Chaffelson/nipyapi@refs/pull/430/head
 pytest>=9.2.0
 requests>=2.34.2
